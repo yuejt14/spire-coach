@@ -27,8 +27,14 @@ public static class GameBoot
     public static int GameErrors;
     public static string? FirstGameError;
 
-    /// <summary>Every different error the game logged, and how often.</summary>
+    /// <summary>Every different error the game logged, and how often. The game's object numbers in brackets are left out, so one kind of error stays one entry.</summary>
     public static readonly Dictionary<string, int> Errors = [];
+
+    /// <summary>Which game is being played, such as "ascension 10 seed 123", so that an error can be played again.</summary>
+    public static string Where = "";
+
+    /// <summary>Errors the game logs although nothing goes wrong, counted here instead of in GameErrors.</summary>
+    public static int Harmless;
     private static object? _releaseInfo;
     // In a class of its own: the game's types cannot be found yet when GameBoot itself is set up.
     private static class Memory { public static readonly MockGodotFileIo Files = new("user://sim"); }
@@ -120,9 +126,21 @@ public static class GameBoot
 
     private static bool CollectLog(LogLevel logLevel, string text)
     {
-        if (logLevel == LogLevel.Error) { GameErrors++; FirstGameError ??= text; Errors[text] = Errors.GetValueOrDefault(text) + 1; }
+        if (logLevel != LogLevel.Error) return false;
+        if (IsHarmless(text)) { Harmless++; return false; }
+        GameErrors++;
+        FirstGameError ??= Where == "" ? text : $"{text} [{Where}]";
+        var kind = Numbers.Replace(text.Split('\n')[0], "");
+        Errors[kind] = Errors.GetValueOrDefault(kind) + 1;
         return false;
     }
+
+    private static readonly System.Text.RegularExpressions.Regex Numbers = new(@" \(\d+\)");
+
+    /// <summary>A card that kills its own player is left on the game's stack of choices, and the game then logs an error about the next item
+    /// on that stack. The run is over by then, so nothing goes wrong (seen with the Whispering Earring playing Monarch's Gaze).</summary>
+    private static bool IsHarmless(string text) =>
+        text.StartsWith("Tried to pop model", StringComparison.Ordinal) && FullRun.Current?.PlayerDead == true;
 
     /// <summary>Gives the game its own English text, read from files instead of through the engine.</summary>
     private static void LoadText()

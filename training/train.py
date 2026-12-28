@@ -308,6 +308,7 @@ def main():
     began = last_save = last_test = time.time()
     before, start = seconds, step
     problems, notes = {}, []
+    errors, first_error, harmless = {}, "", 0  # what the game logged, added up over the whole training (each report counts since the one before)
 
     def over():
         if players and players.problem:
@@ -353,13 +354,18 @@ def main():
             for q in notes:
                 for k, v in q["problems"].items():
                     problems[k] = problems.get(k, 0) + v
+                for k, v in q.get("errorKinds", {}).items():
+                    errors[k] = errors.get(k, 0) + v
+                harmless += q.get("harmlessErrors", 0)
+                first_error = first_error or q["firstError"] or ""
+            round_errors = sum(q["gameErrors"] for q in notes)
             step += 1
             decisions += data.n
             seconds = before + time.time() - began
             here = runs[runs[:, COL["ascension"]] == level]
             recent = (recent + here[:, COL["won"]].tolist())[-400:]
             line = dict(step=step, decisions=decisions, seconds=round(seconds, 1), level=level, play=round(t1 - t0, 2), learn=round(t2 - t1, 2),
-                        memory_mb=max(q["memoryMb"] for q in notes), broken=sum(problems.values()), **stats)
+                        memory_mb=max(q["memoryMb"] for q in notes), broken=sum(problems.values()), game_errors=round_errors, **stats)
             if len(runs):
                 line |= score(runs)
             if hub:
@@ -391,7 +397,7 @@ def main():
     for q in notes:
         for k, v in q["unknownWords"].items():
             unknown[k] = unknown.get(k, 0) + v
-    print(f"game errors: {sum(q['gameErrors'] for q in notes)} {next((q['firstError'][:300] for q in notes if q['firstError']), '')}, unknown words: {unknown}, "
+    print(f"game errors: {sum(errors.values())} {first_error[:300]}, of these kinds: {errors}, harmless: {harmless}, unknown words: {unknown}, "
           f"foreign posts: {sum(q['foreignPosts'] for q in notes)}, replaced workers: {workers.restarts if workers else 0}", flush=True)
     if players:
         players.stop()

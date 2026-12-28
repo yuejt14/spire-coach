@@ -125,8 +125,10 @@ class Workers:
         self.quiet, self.actor = quiet, actor
         self.name = name  # keeps the logs of different trainings apart
         (LAB / "logs").mkdir(exist_ok=True)
-        for i in range(count):
-            (LAB / "logs" / f"{name}worker{i}.log").write_text("")
+        for i in range(count):  # the last start's log is kept beside the new one, as ...worker{i}.old.log
+            log = LAB / "logs" / f"{name}worker{i}.log"
+            if log.exists():
+                log.replace(log.with_suffix(".old.log"))
         self.pool = ThreadPoolExecutor(count)
         self.all = list(self.pool.map(lambda i: Worker(i, name, quiet, actor), range(count)))
         self.info = self.all[0].info

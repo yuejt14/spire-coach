@@ -66,6 +66,11 @@ public sealed class FullRun(Pump pump, CharacterModel character, int ascension, 
     /// <summary>The run being played, for the few screens the game cannot show here (see LiveRules).</summary>
     public static FullRun? Current;
 
+    /// <summary>Whether the player has died, for errors the game logs after that (see GameBoot).</summary>
+    public bool PlayerDead => _player is { Creature.IsAlive: false };
+
+    private bool _lossReported;
+
     public IBrain FightBrain = new RandomBrain(seed);
     public IRunBrain RunBrain = new RandomRunBrain(seed);
     public Action<string>? Trace;
@@ -137,6 +142,9 @@ public sealed class FullRun(Pump pump, CharacterModel character, int ascension, 
                 if (room is CombatRoom { ShouldResumeParentEventAfterCombat: true } && _state.CurrentRoomCount > 1) Do(Run.ProceedFromTerminalRewardsScreen(), "Going back to the event");
                 else Travel();
             }
+            // Died outside a fight's decisions, for example during the Whispering Earring's turn while entering a room.
+            if (!_lossReported) Reached?.Invoke(Milestone.Lost, 0);
+            if (_state.CurrentRoom is { } last) place = $"{last.RoomType} {last.ModelId?.Entry}";
             return Result(false, place);
         }
         finally
@@ -192,11 +200,12 @@ public sealed class FullRun(Pump pump, CharacterModel character, int ascension, 
             _fightDecisions += result.Decisions;
             _potionsUsed += result.PotionsUsed;
             pump.Drain();
-            if (!result.Won) { Reached?.Invoke(Milestone.Lost, result.DamageShare); return false; }
-            _fightsWon++;
-            if (IsFinalBoss()) Reached?.Invoke(Milestone.Won, 1);
-            else if (room.RoomType == RoomType.Boss) Reached?.Invoke(_state.CurrentActIndex switch { 0 => Milestone.Act1Boss, 1 => Milestone.Act2Boss, _ => Milestone.FirstOfTwoBosses }, 1);
+            if (!result.Won) { _lossReported = true; Reached?.Invoke(Milestone.Lost, result.DamageShare); return false; }
         }
+        // Also when the fight was already over before the first decision, for example won by the Whispering Earring's turn.
+        _fightsWon++;
+        if (IsFinalBoss()) Reached?.Invoke(Milestone.Won, 1);
+        else if (room.RoomType == RoomType.Boss) Reached?.Invoke(_state.CurrentActIndex switch { 0 => Milestone.Act1Boss, 1 => Milestone.Act2Boss, _ => Milestone.FirstOfTwoBosses }, 1);
         if (IsFinalBoss()) return true;
         if (room.Encounter.ShouldGiveRewards) Do(room.OfferRoomEndRewards(), "Collecting rewards");
         return true;

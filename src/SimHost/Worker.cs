@@ -128,6 +128,7 @@ public sealed class Worker(Pump pump, CharacterModel hero, Stream input, Stream 
             // Mostly the level being learned, sometimes an easier one so those are not forgotten.
             int ascension = _level == 0 || random.NextDouble() < 0.8 ? _level : random.Next(_level);
             var brain = new Student(this, random);
+            GameBoot.Where = $"ascension {ascension} seed {seed}";
             _run = new Batch();
             try
             {
@@ -185,6 +186,7 @@ public sealed class Worker(Pump pump, CharacterModel hero, Stream input, Stream 
         for (int seed = firstSeed; seed < firstSeed + count; seed++)
         {
             var run = new FullRun(pump, hero, ascension, seed);
+            GameBoot.Where = $"test, ascension {ascension} seed {seed}";
             if (player == 0) { var brain = new ModelBrain(Scorer, null); run.FightBrain = brain; run.RunBrain = brain; }
             if (player == 2) run.FightBrain = new RuleBrain(seed);
             try { Report(run.Play(), ascension, seed); }
@@ -207,8 +209,11 @@ public sealed class Worker(Pump pump, CharacterModel hero, Stream input, Stream 
     {
         Batch.Block(_to, _results);
         _results = [];
-        var text = JsonSerializer.SerializeToUtf8Bytes(new { problems = _problems, unknownWords = Vocabulary.UnknownWords, gameErrors = GameBoot.GameErrors, firstError = GameBoot.FirstGameError, foreignPosts = pump.ForeignPosts, memoryMb = Environment.WorkingSet / 1048576 });
+        // Errors since the last report, like the problems, so that the trainer can add up the reports.
+        var text = JsonSerializer.SerializeToUtf8Bytes(new { problems = _problems, unknownWords = Vocabulary.UnknownWords, gameErrors = GameBoot.GameErrors, firstError = GameBoot.FirstGameError,
+            errorKinds = GameBoot.Errors, harmlessErrors = GameBoot.Harmless, foreignPosts = pump.ForeignPosts, memoryMb = Environment.WorkingSet / 1048576 });
         _problems.Clear();
+        GameBoot.GameErrors = 0; GameBoot.FirstGameError = null; GameBoot.Errors.Clear(); GameBoot.Harmless = 0;
         _to.Write(text.Length); _to.Write(text); _to.Flush();
     }
 }
