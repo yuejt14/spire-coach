@@ -1,0 +1,292 @@
+"""Compares the two designs in nets.py. Both get the same lessons, the same settings and the same time.
+  designs.py check                       do the player and the learner see the same, and does the order of a pile really not matter?
+  designs.py teach <design> [--epochs]   learn from the games in lab/lessons (made by record.py), judged on games kept aside
+  designs.py train <design> --minutes N  go on by playing, first still guided by the teacher"""
+import argparse
+import copy
+import ctypes
+import json
+import math
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from actor import Actor
+from model import RunNet
+from nets import DESIGNS, size
+from train import Data, score, show
+from worker import LAB, Workers
+
+LESSONS = LAB / "lessons"
+
+
+def teacher():
+    old = torch.load(LESSONS / "teacher.pt", map_location="cuda", weights_only=True)
+    net = RunNet(old["info"]).cuda().eval()
+    net.load_state_dict(old["net"])
+    return net, old["info"]
+
+
+def load(path, info):
+    with np.load(path) as f:
+        part = {k: f[k].astype(np.float32) if f[k].dtype == np.float16 else f[k].astype(np.int32) if f[k].dtype == np.int16 else f[k] for k in f.files}
+    return Data([part], info, "cuda")
+
+
+def pieces(data, at, budget):
+    """Cuts a batch into pieces of similar size, so little time goes into padding."""
+    counts = data.counts[at]
+    tokens = 1 + counts[:, :3].sum(1) + counts[:, 4:7].sum(1)
+    order = torch.argsort(tokens, descending=True)
+    at, tokens = at[order], tokens[order].tolist()
+    start = 0
+    while start < len(at):
+        end = min(len(at), start + max(1, budget // tokens[start]))
+        yield at[start:end]
+        start = end
+
+
+def losses(net, b, guide=None):
+    """Everything both kinds of learning need, one number per decision."""
+    with torch.autocast("cuda", torch.bfloat16):
+        scores, value, win = net(b)
+    logs = torch.log_softmax(scores, -1)
+    out = dict(logs=logs, value=net.value_loss(value, b["returns"]), win=F.binary_cross_entropy_with_logits(win, b["win_returns"].clamp(0, 1), reduction="none"),
+               entropy=-(logs.exp() * logs * b["option_mask"]).sum(-1), guess=value, chance=win)
+    if guide is not None:
+        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+            wanted = torch.log_softmax(guide(b)[0].float(), -1)
+        out["copy"] = (wanted.exp() * (wanted - logs) * b["option_mask"]).sum(-1)  # how far from the teacher's choice
+        out["same"] = (wanted.argmax(-1) == logs.argmax(-1)).float()
+    return out
+
+
+def fresh(design, info):
+    torch.manual_seed(1)
+    net = DESIGNS[design](info).cuda()
+    decay = [p for p in net.parameters() if p.dim() > 1]
+    return net, torch.optim.AdamW([dict(params=decay, weight_decay=0.01), dict(params=[p for p in net.parameters() if p.dim() <= 1], weight_decay=0.0)], lr=3e-4, eps=1e-5, betas=(0.9, 0.98))
+
+
+def judge(net, guide, files, info):
+    total = {}
+    for f in files:
+        data = load(f, info)
+        returns, guesses = [], []
+        for at in pieces(data, torch.arange(data.n, device="cuda"), net.budget):
+            b = data.take(at)
+            with torch.no_grad():
+                l = losses(net, b, guide)
+                returns.append(b["returns"]), guesses.append(net.value_of(l["guess"]))
+            fight = data.fight[at]
+            for name, x in (("copy_fight", l["copy"][fight]), ("copy_run", l["copy"][~fight]), ("same_fight", l["same"][fight]), ("same_run", l["same"][~fight]), ("win_loss", l["win"]), ("value_loss", l["value"])):
+                s, n = total.get(name, (0.0, 0))
+                total[name] = (s + x.sum().item(), n + len(x))
+        returns, guesses = torch.cat(returns), torch.cat(guesses)
+        s, n = total.get("explained", (0.0, 0))
+        total["explained"] = (s + (1 - (returns - guesses).var() / returns.var()).item(), n + 1)
+    return {k: round(s / n, 4) for k, (s, n) in total.items()}
+
+
+def teach(args):
+    guide, info = teacher()
+    files = sorted(LESSONS.glob("games_*.npz"))
+    aside, files = files[-6:], files[:-6]
+    net, opt = fresh(args.design, info)
+    print(f"{args.design}: {size(net):,} weights, {len(files)} files to learn from, {len(aside)} kept aside", flush=True)
+    steps, step, began, rng = args.epochs * len(files) * (32768 // args.minibatch), 0, time.time(), np.random.default_rng(1)
+    for epoch in range(args.epochs):
+        for f in rng.permutation(len(files)):
+            data = load(files[f], info)
+            for at in torch.randperm(data.n, device="cuda").split(args.minibatch):
+                if len(at) < args.minibatch:
+                    continue
+                for group in opt.param_groups:
+                    group["lr"] = args.lr * min(1, (step + 1) / 100) * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * step / steps)))
+                opt.zero_grad(set_to_none=True)
+                for part in pieces(data, at, net.budget):
+                    l = losses(net, data.take(part), guide)
+                    # Choices between fights are four times rarer, and at least as important.
+                    weight = torch.where(data.fight[part], 1.0, 3.0)
+                    ((l["copy"] * weight + 0.25 * l["value"] + 0.25 * l["win"]).sum() / len(at)).backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                opt.step()
+                step += 1
+        print(f"  lesson {epoch + 1}/{args.epochs}, {time.time() - began:.0f} s: {judge(net, guide, aside, info)}", flush=True)
+    torch.save(dict(net=net.state_dict(), info=info, seconds=time.time() - began), LESSONS / f"taught_{args.design}.pt")
+
+
+def learn(net, opt, data, guide, guided, args):
+    adv = torch.zeros_like(data.flat["advantages"])
+    for group in (data.fight, ~data.fight):
+        a = data.flat["advantages"][group]
+        adv[group] = (a - a.mean()) / (a.std() + 1e-6)
+    seen, count = {}, 0
+    for _ in range(args.epochs):
+        for at in torch.randperm(data.n, device="cuda").split(args.minibatch):
+            if len(at) < args.minibatch // 2:
+                continue
+            opt.zero_grad(set_to_none=True)
+            for part in pieces(data, at, net.budget):
+                b, fight = data.take(part), data.fight[part]
+                l = losses(net, b, guide if guided > 0 else None)
+                moved = l["logs"].gather(1, b["actions"].unsqueeze(1)).squeeze(1) - b["log_probs"]
+                ratio, a = moved.exp(), adv[part]
+                policy = -torch.min(ratio * a, ratio.clamp(0.8, 1.2) * a)
+                loss = policy + 0.25 * l["value"] + 0.25 * l["win"] - torch.where(fight, args.entropy_fight, args.entropy_run) * l["entropy"]
+                if guided > 0:
+                    loss = loss + guided * l["copy"]
+                (loss.sum() / len(at)).backward()
+                kl = (ratio - 1 - moved).detach()
+                for name, x in (("fight_kl", kl[fight]), ("run_kl", kl[~fight]), ("fight_entropy", l["entropy"][fight]), ("run_entropy", l["entropy"][~fight]), ("value_loss", l["value"])):
+                    s, n = seen.get(name, (0.0, 0))
+                    seen[name] = (s + x.detach().sum(), n + len(x))
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            opt.step()
+            count += 1
+    returns = data.flat["returns"]
+    out = {k: (s / max(1, n)).item() for k, (s, n) in seen.items()}
+    out["explained"] = (1 - (returns - data.flat["values"]).var() / (returns.var() + 1e-6)).item()
+    return out
+
+
+def train(args):
+    guide, info = teacher()
+    folder = LAB / "runs" / f"design-{args.design}{args.tag}"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "STOP").unlink(missing_ok=True)
+    net, opt = fresh(args.design, info)
+    net.load_state_dict(torch.load(LESSONS / f"taught_{args.design}.pt", map_location="cuda", weights_only=True)["net"])
+    for group in opt.param_groups:
+        group["lr"] = args.lr
+    steady = copy.deepcopy(net)  # the average of its recent selves plays the tests
+    actor = Actor(args.workers, info)
+    actor.net = net
+    workers = Workers(args.workers, f"design-{args.design}{args.tag}-", args.quiet, actor)
+    if args.cores:
+        for w in workers.all:
+            ctypes.windll.kernel32.SetProcessAffinityMask(ctypes.c_void_p(int(w.process._handle)), ctypes.c_size_t((1 << 2 * args.cores) - 1))
+    log = open(folder / "log.jsonl", "a")
+    began, spent, step, decisions, problems, notes = time.time(), 0.0, 0, 0, {}, []
+
+    def test(kind):
+        actor.net = steady
+        runs, _ = workers.test(0, 10, 900_000_000, args.test_runs)
+        actor.net = net
+        line = dict(kind=kind, minutes=round(spent / 60, 1), decisions=decisions, **score(runs))
+        print("  test " + show(f"ascension 10, {kind}", line), flush=True)
+        with open(folder / "tests.jsonl", "a") as f:
+            f.write(json.dumps(line) + "\n")
+
+    test("taught")
+    share = args.decisions // args.workers
+    # Only time spent playing and learning counts, so tests cost neither design anything.
+    while spent < args.minutes * 60 and not (folder / "STOP").exists():
+        t0, asked = time.time(), actor.answered
+        parts = workers.each(lambda i, w: w.collect(share, 1 + i * 25_000_000 % 800_000_000 + workers.restarts * 997 + i // 32 * 5_000_000, 10, args.lam))
+        t1 = time.time()
+        if actor.problem:
+            raise actor.problem
+        data = Data([q[0] for q in parts], info, "cuda")
+        guided = args.guide * max(0.0, 1 - spent / 60 / max(1e-6, args.guide_minutes))
+        stats = learn(net, opt, data, guide, guided, args)
+        with torch.no_grad():
+            for a, b in zip(steady.parameters(), net.parameters()):
+                a.lerp_(b, args.average)
+        torch.cuda.synchronize()
+        t2 = time.time()
+        if not np.isfinite(stats["value_loss"]):
+            raise SystemExit("The learning broke down (not a number).")
+        runs, notes = np.concatenate([q[1] for q in parts]), [q[2] for q in parts]
+        for q in notes:
+            for k, v in q["problems"].items():
+                problems[k] = problems.get(k, 0) + v
+        step, decisions, spent = step + 1, decisions + data.n, spent + t2 - t0
+        line = dict(step=step, minutes=round(spent / 60, 2), decisions=decisions, play=round(t1 - t0, 2), learn=round(t2 - t1, 2), guided=round(guided, 3), broken=sum(problems.values()),
+                    memory_mb=max(q["memoryMb"] for q in notes), batch=round((actor.answered - asked) / max(1, actor.batches), 1), **stats, **(score(runs) if len(runs) else {}))
+        actor.batches = 0
+        log.write(json.dumps(line) + "\n")
+        log.flush()
+        if step <= 3 or step % 10 == 0:
+            print(f"round {step}: {decisions:,} decisions, {spent / 60:.1f} min, won {line.get('win', 0):.1%}, floor {line.get('floor', 0):.1f}, play {line['play']}s ({line['batch']} games at once), learn {line['learn']}s, "
+                  f"explained {stats['explained']:.2f}, kl {stats['fight_kl']:.4f}/{stats['run_kl']:.4f}, entropy {stats['fight_entropy']:.2f}/{stats['run_entropy']:.2f}", flush=True)
+    torch.save(dict(net=net.state_dict(), steady=steady.state_dict(), opt=opt.state_dict(), info=info, step=step, decisions=decisions, seconds=spent), folder / "latest.pt")
+    if args.minutes > 0:
+        test("trained")
+    print(f"problems: {problems}, game errors {sum(q['gameErrors'] for q in notes)}, replaced workers {workers.restarts}, {(time.time() - began) / 60:.1f} minutes in all", flush=True)
+    workers.stop()
+    actor.stop()
+
+
+def check(args):
+    guide, info = teacher()
+    data = load(sorted(LESSONS.glob("games_*.npz"))[0], info)
+    at = torch.randperm(data.n, device="cuda")[:256]
+    b = data.take(at)
+    # The same decisions with every draw pile and other pile in another order.
+    mixed = dict(b)
+    keys = torch.where(b["pile_mask"] > 0, torch.rand_like(b["pile_mask"]), torch.full_like(b["pile_mask"], 2.0)).argsort(1)
+    for name in ("pile_kinds", "pile_cards", "pile_marks", "pile_mask"):
+        mixed[name] = b[name].gather(1, keys)
+    # The same decisions the way a playing game sends them.
+    actor = Actor(256, info)
+    rows = np.arange(256)
+    from actor import FIELDS, ROOM, WHICH
+    counts = data.counts[at].cpu().numpy()
+    actor.ints[:, :8] = counts
+    for name, group, n, whole, place in actor.fields:
+        table = data.globals if name == "globals" else data.flat[name]
+        for k, i in enumerate(at.tolist()):
+            if group is None:
+                actor.floats[k, place:place + n] = table[i].cpu().numpy()
+                continue
+            c, s = counts[k, WHICH.index(group)], int(data.starts[i, WHICH.index(group)])
+            x = table[s:s + c].reshape(-1).cpu().numpy()
+            (actor.ints if whole else actor.floats)[k, place:place + len(x)] = x
+    sent = actor.batch(rows)
+    for design in DESIGNS:
+        net = DESIGNS[design](info).cuda().eval()
+        path = LESSONS / f"taught_{design}.pt"
+        if path.exists():
+            net.load_state_dict(torch.load(path, map_location="cuda", weights_only=True)["net"])
+        else:
+            for p in net.parameters():  # untrained models score everything the same, which would prove nothing
+                p.data.add_(0.02 * torch.randn_like(p))
+        with torch.no_grad():
+            one, two, three = net(b), net(mixed), net(sent)
+            single = [net(data.take(at[k:k + 1])) for k in range(8)]
+        m = b["option_mask"] > 0
+        spread = one[0][m].std().item()
+        print(f"{design:<8} {size(net):,} weights; scores differ by {spread:.3f}; other pile order {(one[0] - two[0])[m].abs().max():.6f}, as sent by a game {(one[0] - three[0][:, :m.shape[1]])[m].abs().max():.6f}, "
+              f"alone instead of in a batch {max((s[0][0] - one[0][k, :s[0].shape[1]]).abs().max().item() for k, s in enumerate(single)):.6f}")
+    actor.stop()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("what", choices=["check", "teach", "train"])
+    p.add_argument("design", nargs="?", choices=list(DESIGNS))
+    p.add_argument("--minutes", type=float, default=5)
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--minibatch", type=int, default=None)
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--workers", type=int, default=32)
+    p.add_argument("--cores", type=int, default=0, help="use only this many processor cores for the games")
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--decisions", type=int, default=98304)
+    p.add_argument("--lam", type=float, default=0.99)
+    p.add_argument("--entropy-fight", type=float, default=0.006)
+    p.add_argument("--entropy-run", type=float, default=0.03)
+    p.add_argument("--average", type=float, default=0.05)
+    p.add_argument("--guide", type=float, default=0.5)
+    p.add_argument("--guide-minutes", type=float, default=15)
+    p.add_argument("--test-runs", type=int, default=480)
+    p.add_argument("--tag", default="")
+    a = p.parse_args()
+    first = a.what == "teach"
+    a.epochs, a.minibatch, a.lr = a.epochs or (5 if first else 2), a.minibatch or (4096 if first else 8192), a.lr or (5e-4 if first else 1e-4)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.cuda.set_per_process_memory_fraction(0.38)  # a second training may be using the card
+    dict(check=check, teach=teach, train=train)[a.what](a)

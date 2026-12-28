@@ -1,0 +1,12 @@
+{
+  "id": "SpireCoach",
+  "name": "Spire Coach",
+  "author": "SpireCoach",
+  "description": "Test build: shows a small panel. Read-only, never changes gameplay.",
+  "version": "0.1.0",
+  "has_pck": false,
+  "has_dll": true,
+  "dependencies": [],
+  "affects_gameplay": false,
+  "min_game_version": "0.111.1"
+}

@@ -1,0 +1,11 @@
+bin/
+obj/
+lab/
+__pycache__/
+.claude/
+hub.json
+helper-settings.json
+*.zip
+*.pt
+*.npz
+*.mcr
