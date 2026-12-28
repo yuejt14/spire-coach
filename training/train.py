@@ -7,7 +7,6 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -16,7 +15,7 @@ import torch
 
 from hub import Hub, fingerprint
 from model import RunNet
-from worker import LAB, RESULT, Workers
+from worker import LAB, RESULT, Players, Workers
 
 COL = {name: i for i, name in enumerate(RESULT)}
 SPARSE = {  # flat arrays -> which count they follow, numbers per entry
@@ -142,49 +141,6 @@ def learn(net, opt, data, args):
                 epochs=epoch + 1, run_share=(~data.fight).float().mean().item())
 
 
-class Players:
-    """The game copies of this computer, playing without a break while it learns, always with the newest model. They hand in their games like the helpers do."""
-
-    def __init__(self, workers, hub, lam, first, share=4096):
-        self.workers, self.hub, self.lam, self.first, self.share = workers, hub, lam, first, share
-        self.model, self.ended, self.problem = None, False, None
-        self.threads = [threading.Thread(target=self._play, args=(i,), daemon=True) for i in range(len(workers.all))]
-
-    def offer(self, version, weights, level):
-        self.model = version, weights, level
-        if not self.threads[0].ident:
-            for t in self.threads:
-                t.start()
-
-    def _play(self, i):
-        have = None  # which model this copy knows; a new copy knows none
-        try:
-            while not self.ended:
-                version, weights, level = self.model
-                copy, piece = self.workers.all[i], self.hub.piece(version)
-
-                def go(_, w):
-                    if have != (version, w):
-                        w.load(weights)
-                    if piece:
-                        return w.test(0, piece["ascension"], piece["seed"], piece["count"])
-                    return w.collect(self.share, self.first(i), level, self.lam)
-                answer = self.workers.one(i, go)
-                have = (version, copy) if answer else None
-                if answer and piece:
-                    self.hub.done(piece, answer[0])
-                elif answer:
-                    self.hub.put(version, answer[0], answer[1], [answer[2]], own=True)
-        except Exception as problem:  # noqa: BLE001 - shown by the training, which cannot go on without its games
-            self.problem = problem
-
-    def stop(self):
-        self.ended = True
-        for t in self.threads:
-            if t.ident:
-                t.join(60)
-
-
 def score(runs):
     won = runs[:, COL["won"]]
     return dict(runs=len(runs), win=float(won.mean()), act1=float(((runs[:, COL["act"]] > 1) | (won > 0)).mean()), act2=float(((runs[:, COL["act"]] > 2) | (won > 0)).mean()),
@@ -263,12 +219,12 @@ def main():
     # Only the first seed after a start counts; from there each worker takes the next ones.
     first = lambda i: 1 + i * 60_000_000 + start * 4000 % 50_000_000 + workers.restarts * 997
     alternate = workers and not args.nonstop  # play, then learn, then play
-    players = Players(workers, hub, args.lam, first) if args.nonstop else None
+    players = Players(workers, hub, first) if args.nonstop else None
 
     def show_model(weights):
         hub.offer(step, "inside", weights, level, args.lam, rules)
         if players:
-            players.offer(step, weights, level)
+            players.offer(step, weights, level, args.lam)
 
     def test():
         weights = net.flat()

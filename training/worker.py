@@ -156,3 +156,46 @@ class Workers:
     def stop(self):
         list(self.pool.map(lambda w: w.stop(), self.all))
         self.pool.shutdown()
+
+
+class Players:
+    """Game copies that play without a break, always with the newest model, each at its own pace. basket: takes their games (put) and knows whether test runs are wanted (piece, done)."""
+
+    def __init__(self, workers, basket, first, share=4096):
+        self.workers, self.basket, self.first, self.share = workers, basket, first, share
+        self.model, self.ended, self.problem = None, False, None
+        self.threads = [threading.Thread(target=self._play, args=(i,), daemon=True) for i in range(len(workers.all))]
+
+    def offer(self, version, weights, level, lam):
+        self.model = version, weights, level, lam
+        if not self.threads[0].ident:
+            for t in self.threads:
+                t.start()
+
+    def _play(self, i):
+        have = None  # which model this copy knows; a new copy knows none
+        try:
+            while not self.ended:
+                version, weights, level, lam = self.model
+                copy, piece = self.workers.all[i], self.basket.piece(version)
+
+                def go(_, w):
+                    if have != (version, w) and weights is not None:  # None: the model on the graphics card chooses
+                        w.load(weights)
+                    if piece:
+                        return w.test(0, piece["ascension"], piece["seed"], piece["count"])
+                    return w.collect(self.share, self.first(i), level, lam)
+                answer = self.workers.one(i, go)
+                have = (version, copy) if answer else None
+                if answer and piece:
+                    self.basket.done(piece, answer[0])
+                elif answer:
+                    self.basket.put(version, answer[0], answer[1], [answer[2]], own=True)
+        except BaseException as problem:  # noqa: BLE001 - shown by the main program, which cannot go on without its games
+            self.problem = problem
+
+    def stop(self):
+        self.ended = True
+        for t in self.threads:
+            if t.ident:
+                t.join(60)

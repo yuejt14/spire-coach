@@ -5,13 +5,14 @@ import json
 import os
 import platform
 import socket
+import threading
 import time
 from pathlib import Path
 
 import numpy as np
 
 from hub import VERSION, fingerprint, pack, sign, unpack
-from worker import LAB, Workers
+from worker import LAB, Players, Workers
 
 HOME = LAB.parent
 HALF = ("card_data", "enemy_data", "power_amounts", "relic_amounts", "option_data", "globals")
@@ -135,28 +136,65 @@ class Table:
             self.actor.stop()
 
 
-def examine(table, line, version):
-    """Plays its share of a test, if the main computer wants one. Every game copy asks for the next few runs by itself."""
-    ask = lambda: patient(lambda: line.ask("GET", f"/test/{version}"), "Asking for tests")
-    waiting = [ask()]  # one question for all; most of the time there is no test
-    if waiting[0] is None:
-        return
+class Basket:
+    """Between the game copies, which never wait, and the line to the main computer."""
 
-    def go(i, w):
-        done = 0
-        while not (HOME / "STOP").exists():
-            piece = waiting.pop() if i == 0 and waiting else ask()
-            if piece is None:
-                break
-            piece, _ = unpack(piece)
-            runs, _ = w.test(0, piece["ascension"], piece["seed"], piece["count"])
-            parcel = pack(piece, dict(runs=runs))
-            patient(lambda: line.ask("POST", "/test", parcel), "Sending a test")
-            done += piece["count"]
-        return done
-    done = sum(table.workers.each(go))
-    if done:
-        say(f"{done} test runs played for model {version}")
+    def __init__(self, line, most):
+        self.line, self.most = line, most
+        self.lock, self.games, self.pieces, self.exam, self.tested = threading.Lock(), [], [], None, 0
+
+    def look(self, version):
+        """One question for all game copies: is a test wanted? Most of the time there is none."""
+        if self.exam != version:
+            piece = self._ask(version)
+            if piece:
+                with self.lock:
+                    self.pieces.append(piece)
+                    self.exam = version
+
+    def _ask(self, version):
+        answer = patient(lambda: self.line.ask("GET", f"/test/{version}"), "Asking for tests")
+        return unpack(answer)[0] if answer else None
+
+    def piece(self, version):
+        with self.lock:
+            if self.exam != version:
+                return None
+            if self.pieces:
+                return self.pieces.pop()
+        piece = self._ask(version)
+        if piece is None:
+            with self.lock:
+                self.exam = None
+        return piece
+
+    def done(self, piece, runs):
+        parcel = pack(piece, dict(runs=runs))
+        patient(lambda: self.line.ask("POST", "/test", parcel), "Sending a test")
+        with self.lock:
+            self.tested += piece["count"]
+
+    def put(self, version, batch, runs, notes, own=True):
+        with self.lock:
+            self.games.append((version, batch, runs, notes))
+            while sum(len(g[1]["actions"]) for g in self.games) > self.most:  # the main computer is away: only the newest are worth keeping
+                self.games.pop(0)
+
+    def ready(self):
+        with self.lock:
+            return sum(len(g[1]["actions"]) for g in self.games)
+
+    def parcels(self, seconds):
+        """Everything that was played since the last delivery, one parcel for each model."""
+        with self.lock:
+            games, self.games = self.games, []
+        for version in sorted({g[0] for g in games}):
+            mine = [g for g in games if g[0] == version]
+            batch = {k: np.concatenate([g[1][k] for g in mine]) for k in mine[0][1]}
+            made = len(batch["actions"])
+            batch = {k: v.astype(np.float16) if k in HALF else v.astype(np.int16) if v.dtype == np.int32 and np.abs(v).max(initial=0) < 32768 else v for k, v in batch.items()}
+            arrays = {f"b.{k}": v for k, v in batch.items()} | dict(runs=np.concatenate([g[2] for g in mine]))
+            yield made, pack(dict(version=version, speed=made / max(0.1, seconds), notes=[n for g in mine for n in g[3]]), arrays)
 
 
 def main():
@@ -171,7 +209,18 @@ def main():
     # Every helper has its own range of runs, and starts somewhere else in it each time.
     first = 950_000_000 + hello["number"] % 16 * 64_000_000 + int(time.time()) % 900_000
     info = hello["info"]
-    table, order, sent, began, stop = None, dict(version=-1), 0, time.time(), HOME / "STOP"
+    each = max(4096, int(settings.get("decisions_per_delivery", 32768)))
+    table, players, order, sent, stop = None, None, dict(version=-1), 0, HOME / "STOP"
+    basket, began, last = Basket(line, 8 * each), time.time(), time.time()
+
+    def deliver():
+        nonlocal sent, last
+        now = time.time()
+        for made, parcel in basket.parcels(now - last):
+            patient(lambda: line.ask("POST", "/games", parcel), "Sending the games")
+            sent += made
+        last = now
+
     try:
         while not stop.exists():
             news = patient(lambda: line.ask("GET", f"/model/{order['version']}"), "Fetching the model")
@@ -181,33 +230,39 @@ def main():
                     raise SystemExit(WRONG)
                 if table is None or table.design != order["design"]:
                     if table:
+                        players.stop()
                         table.close()
                     table = Table(order["design"], info, settings)
-                table.load(arrays["weights"])
+                    # Only the first seed after a start counts; from there each game copy takes the next ones.
+                    players = Players(table.workers, basket, lambda i: first + i % 64 * 1_000_000 + table.workers.restarts * 997, max(256, each // len(table.workers.all)))
+                    began = last = time.time()
+                if table.net is not None:
+                    table.load(arrays["weights"])
+                players.offer(order["version"], arrays["weights"] if table.net is None else None, order["level"], order["lam"])
             if table is None:
                 say("Connected. No training is running on the main PC yet; waiting.")
                 time.sleep(5)
                 continue
-            examine(table, line, order["version"])
-            t, count = time.time(), len(table.workers.all)
-            share = max(256, int(settings.get("decisions_per_delivery", 32768)) // count)
-            parts = table.workers.each(lambda i, w: w.collect(share, first + i % 64 * 1_000_000 + table.workers.restarts * 997, order["level"], order["lam"]))
-            if table.actor and table.actor.problem:
-                raise table.actor.problem
-            if not parts:
-                raise SystemExit("All games stopped. See the files in lab/logs.")
-            batch = {k: np.concatenate([p[0][k] for p in parts]) for k in parts[0][0]}
-            made = len(batch["actions"])
-            batch = {k: v.astype(np.float16) if k in HALF else v.astype(np.int16) if v.dtype == np.int32 and np.abs(v).max(initial=0) < 32768 else v for k, v in batch.items()}
-            arrays = {f"b.{k}": v for k, v in batch.items()} | dict(runs=np.concatenate([p[1] for p in parts]))
-            parcel = pack(dict(version=order["version"], speed=made / (time.time() - t), notes=[p[2] for p in parts]), arrays)
-            patient(lambda: line.ask("POST", "/games", parcel), "Sending the games")
-            sent += made
-            say(f"{sent:,} decisions sent, {sent / (time.time() - began):,.0f} per second, model {order['version']}, Ascension {order['level']}")
+            basket.look(order["version"])
+            asked = time.time()
+            while basket.ready() < each and time.time() - asked < 15 and not stop.exists() and not players.problem:
+                time.sleep(0.1)
+            if players.problem or (table.actor and table.actor.problem):
+                raise players.problem or table.actor.problem
+            if basket.ready() >= each:
+                deliver()
+                say(f"{sent:,} decisions sent, {sent / (time.time() - began):,.0f} per second, model {order['version']}, Ascension {order['level']}" + (f", {basket.tested} test runs" if basket.tested else ""))
     except KeyboardInterrupt:
         pass
     finally:
         if table:
+            players.stop()
+            if stop.exists() and basket.ready():  # stopped politely: hand in what is finished
+                try:
+                    for made, parcel in basket.parcels(time.time() - last):
+                        line.ask("POST", "/games", parcel)
+                except (OSError, http.client.HTTPException):
+                    pass
             table.close()
         say("stopped")
 
