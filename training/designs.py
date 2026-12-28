@@ -1,6 +1,8 @@
 """Compares the two designs in nets.py. Both get the same lessons, the same settings and the same time.
   designs.py check                       do the player and the learner see the same, and does the order of a pile really not matter?
   designs.py teach <design> [--epochs]   learn from the games in lab/lessons (made by record.py), judged on games kept aside
+  designs.py follow <design> --lessons lab/runs/RUN/lessons --teacher lab/runs/RUN/latest.pt
+                                         learn without end from the games a running training keeps (train.py --lessons)
   designs.py train <design> --minutes N  go on by playing, first still guided by the teacher"""
 import argparse
 import copy
@@ -125,6 +127,88 @@ def teach(args):
                 step += 1
         print(f"  lesson {epoch + 1}/{args.epochs}, {time.time() - began:.0f} s: {judge(net, guide, aside, info)}", flush=True)
     torch.save(dict(net=net.state_dict(), info=info, seconds=time.time() - began), LESSONS / f"taught_{args.design}.pt")
+
+
+def follow(args):
+    """Learns without end from the lessons a running training sets aside (train.py --lessons), always copying its newest save.
+    Every 8th file is kept aside to judge on. Stops with a file STOP in its folder, and goes on where it stopped."""
+    folder = LAB / "runs" / f"follow-{args.design}{args.tag}"
+    folder.mkdir(parents=True, exist_ok=True)
+    stop, saved = folder / "STOP", folder / "latest.pt"
+    stop.unlink(missing_ok=True)
+    guide, info = teacher()
+    known = TEACHER.stat().st_mtime
+    net, opt = fresh(args.design, info)
+    step, decisions, spent = 0, 0, 0.0
+    if saved.exists():
+        old = torch.load(saved, map_location=DEVICE, weights_only=True)
+        net.load_state_dict(old["net"]), opt.load_state_dict(old["opt"])
+        step, decisions, spent = old["step"], old["decisions"], old["seconds"]
+    for group in opt.param_groups:
+        group["lr"] = args.lr
+    print(f"{args.design}: {size(net):,} weights, {decisions:,} decisions learned so far; lessons from {LESSONS}, teacher {TEACHER}", flush=True)
+    used, began, last_save, last_judge, idle = {}, time.time(), time.time(), 0.0, False
+    aside = lambda f: int(f.stem[6:]) % 8 == 0
+
+    def save():
+        new = folder / "latest.tmp"
+        torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), info=info, step=step, decisions=decisions, seconds=spent), new)
+        new.replace(saved)
+
+    while not stop.exists() and not (0 < args.minutes * 60 <= time.time() - began):
+        if TEACHER.stat().st_mtime != known:  # the training saved a newer model: copy that one from now on
+            known = TEACHER.stat().st_mtime
+            guide, _ = teacher()
+        files = sorted(LESSONS.glob("games_*.npz"))
+        todo = [f for f in files if not aside(f) and used.get(f.name, 0) < args.passes]
+        if not todo:
+            if not idle:
+                print("waiting for new lessons", flush=True)
+            idle = True
+            time.sleep(5)
+            continue
+        idle = False
+        f = min(todo, key=lambda f: (used.get(f.name, 0), -int(f.stem[6:])))  # the least used, newest first
+        used[f.name] = used.get(f.name, 0) + 1
+        for name in list(used):
+            if name not in {g.name for g in files}:
+                del used[name]
+        try:
+            data = load(f, info)
+        except (OSError, ValueError):  # removed by the training meanwhile
+            continue
+        t = time.time()
+        for at in shuffled(data.n).split(args.minibatch):
+            if len(at) < args.minibatch // 2:
+                continue
+            for group in opt.param_groups:
+                group["lr"] = args.lr * min(1, (step + 1) / 100)
+            opt.zero_grad(set_to_none=True)
+            for part in pieces(data, at, net.budget // SHARE):
+                l = losses(net, data.take(part), guide)
+                weight = torch.where(data.fight[part], 1.0, 3.0)  # choices between fights are four times rarer, and at least as important
+                ((l["copy"] * weight + 0.25 * l["value"] + 0.25 * l["win"]).sum() / len(at)).backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            opt.step()
+            step += 1
+            decisions += len(at)
+        settle(DEVICE)
+        took = time.time() - t
+        spent += took
+        if args.load < 1:  # leave the graphics chip to the training part of the time
+            time.sleep(took * (1 / args.load - 1))
+        if time.time() - last_save > 120:
+            save()
+            last_save = time.time()
+        if time.time() - last_judge > args.judge_minutes * 60:
+            kept = [g for g in files if aside(g)][-4:]
+            line = dict(step=step, decisions=decisions, minutes=round(spent / 60, 2), speed=round(data.n / took), **(judge(net, guide, kept, info) if kept else {}))
+            with open(folder / "log.jsonl", "a") as log:
+                log.write(json.dumps(line) + "\n")
+            print(f"{decisions:,} decisions, {spent / 60:.1f} min learning, {line['speed']:,} per second: " + ", ".join(f"{k} {v}" for k, v in line.items() if k not in ("step", "decisions", "minutes", "speed")), flush=True)
+            last_judge = time.time()
+    save()
+    print(f"saved after {decisions:,} decisions, {spent / 60:.1f} minutes of learning", flush=True)
 
 
 def learn(net, opt, data, guide, guided, args):
@@ -277,7 +361,7 @@ def check(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("what", choices=["check", "teach", "train"])
+    p.add_argument("what", choices=["check", "teach", "follow", "train"])
     p.add_argument("design", nargs="?", choices=list(DESIGNS))
     p.add_argument("--minutes", type=float, default=5)
     p.add_argument("--epochs", type=int, default=None)
@@ -296,12 +380,15 @@ if __name__ == "__main__":
     p.add_argument("--test-runs", type=int, default=480)
     p.add_argument("--tag", default="")
     p.add_argument("--lessons", type=Path, default=LESSONS, help="folder with the games_*.npz to learn from, for example lab/runs/regent/lessons")
+    p.add_argument("--passes", type=int, default=3, help="follow: how often each lesson file is learned from")
+    p.add_argument("--load", type=float, default=1.0, help="follow: largest share of the time the graphics chip may work, for example 0.5")
+    p.add_argument("--judge-minutes", type=float, default=10, help="follow: how often to judge on the files kept aside")
     p.add_argument("--teacher", type=Path, help="the model to copy; teacher.pt in the lessons folder unless given, for example lab/runs/regent/latest.pt")
     a = p.parse_args()
     LESSONS, TEACHER = a.lessons, a.teacher or a.lessons / "teacher.pt"
-    first = a.what == "teach"
-    a.epochs, a.minibatch, a.lr = a.epochs or (5 if first else 2), a.minibatch or (4096 if first else 8192), a.lr or (5e-4 if first else 1e-4)
+    first = a.what in ("teach", "follow")
+    a.epochs, a.minibatch, a.lr = a.epochs or (5 if first else 2), a.minibatch or (4096 if first else 8192), a.lr or (3e-4 if a.what == "follow" else 5e-4 if first else 1e-4)
     torch.backends.cuda.matmul.allow_tf32 = True
     if DEVICE == "cuda":
         torch.cuda.set_per_process_memory_fraction(0.38)  # a second training may be using the card
-    dict(check=check, teach=teach, train=train)[a.what](a)
+    dict(check=check, teach=teach, follow=follow, train=train)[a.what](a)
