@@ -11,14 +11,14 @@ import torch
 
 from model import RunNet
 from speed import INFO
-from train import Data, best_device, learn, settle
+from train import Data, best_device, best_pieces, learn, settle
 from worker import LAB, Workers
 
 FILE = LAB / "same_learning.pt"
 ARGS = SimpleNamespace(epochs=3, minibatch=8192, clip=0.2, entropy=0.01, gpu_load=1.0)
 
 
-def once(kept, device):
+def once(kept, device, pieces=0):
     """One round of learning, exactly like in the training."""
     net = RunNet(kept["info"]).to(device)
     net.load_state_dict(kept["net"])
@@ -32,7 +32,7 @@ def once(kept, device):
     torch.manual_seed(1)
     settle(device)
     t = time.time()
-    stats = learn(net, opt, data, ARGS)
+    stats = learn(net, opt, data, SimpleNamespace(**vars(ARGS), pieces=pieces or best_pieces(device)))
     settle(device)
     return net.flat() - before, stats, data.n * stats["epochs"] / (time.time() - t)
 
@@ -86,12 +86,12 @@ def rehearse():
     compare(kept | dict(moved=torch.from_numpy(moved), stats=stats), best_device())
 
 
-def check(device):
-    compare(torch.load(FILE, map_location="cpu", weights_only=True), device)
+def check(device, pieces=0):
+    compare(torch.load(FILE, map_location="cpu", weights_only=True), device, pieces)
 
 
-def compare(kept, device):
-    moved, stats, speed = once(kept, device)
+def compare(kept, device, pieces=0):
+    moved, stats, speed = once(kept, device, pieces)
     there = kept["moved"].numpy()
     alike = float(moved @ there / (np.linalg.norm(moved) * np.linalg.norm(there)))
     print(f"on {device}: {speed:,.0f} decisions per second")

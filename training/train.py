@@ -32,6 +32,10 @@ def best_device():
     return "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
 
+def best_pieces(device):
+    return {"mps": 16, "cuda": 4}.get(device, 8)  # measured on real games
+
+
 def settle(device):
     """Waits until the graphics chip has really finished."""
     if device == "cuda":
@@ -63,6 +67,7 @@ class Data:
         self.info = info
         self.counts = self.flat.pop("counts").reshape(-1, 8).long()
         self.starts = torch.cumsum(self.counts, 0) - self.counts
+        self.size = 3 * self.counts[:, 5] + self.counts[:, 4]  # options and cards in the piles take the most work
         self.n = len(self.counts)
         self.globals = self.flat.pop("globals").reshape(self.n, -1)
         for name, (_, size) in SPARSE.items():
@@ -108,30 +113,34 @@ def learn(net, opt, data, args):
             if len(at) < args.minibatch // 2:
                 continue
             began = time.perf_counter()
-            b = data.take(at)
-            with torch.autocast(adv.device.type, torch.bfloat16):
-                scores, value, win = net(b)
-            scores, value, win = scores.float(), value.float(), win.float()
-            logs = torch.log_softmax(scores, -1)
-            new = logs.gather(1, b["actions"].unsqueeze(1)).squeeze(1)
-            moved = new - b["log_probs"]
-            ratio = moved.exp()
-            a = adv[at]
-            policy = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
-            value_loss = (value - b["returns"]).square().mean()
-            win_loss = torch.nn.functional.binary_cross_entropy_with_logits(win, b["win_returns"].clamp(0, 1))
-            entropy = -(logs.exp() * logs * b["option_mask"]).sum(-1)
-            loss = policy + value_loss + 0.1 * win_loss - args.entropy * entropy.mean()
+            if args.pieces > 1:  # decisions of similar size together, so that little time goes into padding
+                at = at[torch.argsort(data.size[at])]
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            kept = []
+            for piece in at.tensor_split(args.pieces):  # their gradients add up to those of the whole minibatch
+                b = data.take(piece)
+                with torch.autocast(adv.device.type, torch.bfloat16):
+                    scores, value, win = net(b)
+                scores, value, win = scores.float(), value.float(), win.float()
+                logs = torch.log_softmax(scores, -1)
+                new = logs.gather(1, b["actions"].unsqueeze(1)).squeeze(1)
+                moved = new - b["log_probs"]
+                ratio = moved.exp()
+                a = adv[piece]
+                policy = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a)
+                value_loss = (value - b["returns"]).square()
+                win_loss = torch.nn.functional.binary_cross_entropy_with_logits(win, b["win_returns"].clamp(0, 1), reduction="none")
+                entropy = -(logs.exp() * logs * b["option_mask"]).sum(-1)
+                ((policy + value_loss + 0.1 * win_loss - args.entropy * entropy).sum() / len(at)).backward()
+                kept.append(torch.stack([value_loss, entropy, ratio - 1 - moved]).detach())
             torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
             opt.step()
             fight = data.fight[at]
-            kl = ratio - 1 - moved
+            value_loss, entropy, kl = torch.cat(kept, 1)
             if args.gpu_load < 1:  # rest after every step, so the card stays cooler and quieter
                 settle(adv.device.type)
                 time.sleep((time.perf_counter() - began) * (1 / args.gpu_load - 1))
-            stats.append(torch.stack([value_loss, entropy[fight].mean(), entropy[~fight].mean(), kl[fight].mean(), kl[~fight].mean()]).detach())
+            stats.append(torch.stack([value_loss.mean(), entropy[fight].mean(), entropy[~fight].mean(), kl[fight].mean(), kl[~fight].mean()]))
         if torch.stack(stats[-4:])[:, 3].mean() > 0.02:  # it moved far enough for one round
             break
     returns = data.flat["returns"]
@@ -160,6 +169,7 @@ def main():
     p.add_argument("--decisions", type=int, default=98304)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--minibatch", type=int, default=8192)
+    p.add_argument("--pieces", type=int, default=0, help="cut every minibatch into this many pieces of similar size; changes only the speed. 0 = what suits this computer")
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--clip", type=float, default=0.2)
     p.add_argument("--entropy", type=float, default=0.01)
@@ -183,6 +193,7 @@ def main():
         raise SystemExit(f"This training goes on at another computer now. Bring it back with move.py, or delete {folder / 'MOVED'} to go on from the older save here.")
     stop.unlink(missing_ok=True)
     device = best_device()
+    args.pieces = args.pieces or best_pieces(device)
     torch.backends.cuda.matmul.allow_tf32 = True
     if sys.platform == "darwin":  # no sleep while training; ends together with this program and changes no setting
         subprocess.Popen(["caffeinate", "-is", "-w", str(os.getpid())])
