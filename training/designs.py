@@ -193,6 +193,8 @@ def follow(args):
             step += 1
             decisions += len(at)
         settle(DEVICE)
+        if DEVICE == "mps":
+            torch.mps.empty_cache()  # every shape keeps its own memory otherwise
         took = time.time() - t
         spent += took
         if args.load < 1:  # leave the graphics chip to the training part of the time
