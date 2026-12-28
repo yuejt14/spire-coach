@@ -3,15 +3,17 @@
 Long training is started and stopped only by the user: start-training.cmd and stop-training.cmd."""
 import argparse
 import json
-import msvcrt
+import os
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from hub import Hub
+from hub import Hub, fingerprint
 from model import RunNet
 from worker import LAB, RESULT, Workers
 
@@ -24,6 +26,33 @@ SPARSE = {  # flat arrays -> which count they follow, numbers per entry
 }
 MASKS = {"card_mask": 0, "enemy_mask": 1, "relic_mask": 2, "power_mask": 3, "pile_mask": 4, "option_mask": 5, "word_mask": 6, "link_mask": 7}
 VOCABULARY = ("cards", "marks", "powers", "monsters", "relics", "potions", "words")
+
+
+def best_device():
+    return "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+
+
+def settle(device):
+    """Waits until the graphics chip has really finished."""
+    if device == "cuda":
+        torch.cuda.synchronize()
+    elif device == "mps":
+        torch.mps.synchronize()
+
+
+def alone(folder):
+    """Two trainings of the same run would overwrite each other. The system frees the lock however this program ends."""
+    lock = open(folder / "running.lock", "w")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit("This training is already running.")
+    return lock
 
 
 class Data:
@@ -75,12 +104,12 @@ def learn(net, opt, data, args):
             adv[group] = (raw[group] - raw[group].mean()) / (raw[group].std() + 1e-6)
     stats = []
     for epoch in range(args.epochs):
-        for at in torch.randperm(data.n, device=adv.device).split(args.minibatch):
+        for at in torch.randperm(data.n).to(adv.device).split(args.minibatch):
             if len(at) < args.minibatch // 2:
                 continue
             began = time.perf_counter()
             b = data.take(at)
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast(adv.device.type, torch.bfloat16):
                 scores, value, win = net(b)
             scores, value, win = scores.float(), value.float(), win.float()
             logs = torch.log_softmax(scores, -1)
@@ -100,14 +129,14 @@ def learn(net, opt, data, args):
             fight = data.fight[at]
             kl = ratio - 1 - moved
             if args.gpu_load < 1:  # rest after every step, so the card stays cooler and quieter
-                torch.cuda.synchronize()
+                settle(adv.device.type)
                 time.sleep((time.perf_counter() - began) * (1 / args.gpu_load - 1))
             stats.append(torch.stack([value_loss, entropy[fight].mean(), entropy[~fight].mean(), kl[fight].mean(), kl[~fight].mean()]).detach())
         if torch.stack(stats[-4:])[:, 3].mean() > 0.02:  # it moved far enough for one round
             break
     returns = data.flat["returns"]
     explained = 1 - (returns - data.flat["values"]).var() / (returns.var() + 1e-6)
-    value_loss, fight_entropy, run_entropy, fight_kl, run_kl = torch.stack(stats).nanmean(0).tolist()
+    value_loss, fight_entropy, run_entropy, fight_kl, run_kl = torch.stack(stats).cpu().nanmean(0).tolist()
     return dict(value_loss=value_loss, fight_entropy=fight_entropy, run_entropy=run_entropy, fight_kl=fight_kl, run_kl=run_kl, explained=explained.item(),
                 epochs=epoch + 1, run_share=(~data.fight).float().mean().item())
 
@@ -127,7 +156,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("run")
     p.add_argument("--minutes", type=float, default=5, help="0 = until told to stop")
-    p.add_argument("--workers", type=int, default=12)
+    p.add_argument("--workers", type=int, default=12, help="game copies on this computer; 0 = only the helpers play, so this computer needs no game")
     p.add_argument("--decisions", type=int, default=98304)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--minibatch", type=int, default=8192)
@@ -139,6 +168,7 @@ def main():
     p.add_argument("--gpu-load", type=float, default=1.0, help="largest share of the time the graphics card may work, for example 0.6")
     p.add_argument("--quiet", action="store_true", help="run the game copies in low-power mode")
     p.add_argument("--helpers", action="store_true", help="let other PCs play along (helper.py); any number, coming and going as they like")
+    p.add_argument("--hub", type=Path, help="another settings file than lab/hub.json, to try something beside a running training")
     p.add_argument("--save-minutes", type=float, default=2)
     p.add_argument("--test-minutes", type=float, default=30)
     p.add_argument("--test-runs", type=int, default=480)
@@ -147,23 +177,27 @@ def main():
     folder = LAB / "runs" / args.run
     folder.mkdir(parents=True, exist_ok=True)
     saved, stop = folder / "latest.pt", folder / "STOP"
-    # Two trainings of the same run would overwrite each other. Windows frees the lock however this program ends.
-    lock = open(folder / "running.lock", "w")
-    try:
-        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-    except OSError:
-        raise SystemExit("This training is already running.")
+    lock = alone(folder)  # noqa: F841 - held until the end
+    if (folder / "MOVED").exists():
+        raise SystemExit(f"This training goes on at another computer now. Bring it back with move.py, or delete {folder / 'MOVED'} to go on from the older save here.")
     stop.unlink(missing_ok=True)
-    device = "cuda"
+    device = best_device()
     torch.backends.cuda.matmul.allow_tf32 = True
-    workers = Workers(args.workers, args.run + "-", args.quiet)
-    info = workers.info
-    hub = Hub(LAB / "hub.json", LAB, info) if args.helpers else None
+    if sys.platform == "darwin":  # no sleep while training; ends together with this program and changes no setting
+        subprocess.Popen(["caffeinate", "-is", "-w", str(os.getpid())])
+    old = torch.load(saved, map_location=device, weights_only=True) if saved.exists() else None
+    if args.workers:
+        workers = Workers(args.workers, args.run + "-", args.quiet)
+        info, rules = workers.info, fingerprint(LAB, "inside")
+    else:
+        if not args.helpers or not old or "rules" not in old:
+            raise SystemExit("Without games of its own, this computer needs --helpers and a training that was moved here with move.py.")
+        workers, info, rules = None, old["info"], old["rules"]
+    hub = Hub(args.hub or LAB / "hub.json", LAB, info) if args.helpers else None
     net = RunNet(info).to(device)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr, eps=1e-5)
     step, decisions, seconds, level, recent = 0, 0, 0.0, 0, []
-    if saved.exists():
-        old = torch.load(saved, map_location=device, weights_only=True)
+    if old:
         if any(old["info"][k] != info[k] for k in VOCABULARY):
             raise SystemExit("The game's cards, monsters or events changed since this run was saved.")
         net.load_state_dict(old["net"])
@@ -176,17 +210,26 @@ def main():
     def save():
         # Write next to the old file first, so a crash can never leave a broken save.
         new = folder / "latest.tmp"
-        torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), info=info, step=step, decisions=decisions, seconds=seconds, level=level, recent=recent), new)
+        torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), info=info, rules=rules, step=step, decisions=decisions, seconds=seconds, level=level, recent=recent), new)
         new.replace(saved)
 
     def test():
         weights = net.flat()
-        workers.each(lambda i, w: w.load(weights))
+        if workers:
+            workers.each(lambda i, w: w.load(weights))
+        else:
+            hub.offer(step, "inside", weights, level, args.lam, rules)
         line = {"step": step, "decisions": decisions, "seconds": round(seconds), "level": level}
         for ascension in sorted({level, 10}):
             if stop.exists():  # told to stop: do not keep the user waiting for a test
                 return
-            runs, _ = workers.test(0, ascension, 900_000_000, args.test_runs)
+            if workers:
+                runs, _ = workers.test(0, ascension, 900_000_000, args.test_runs)
+            else:
+                runs = hub.test(ascension, 900_000_000, args.test_runs, stop.exists)
+                if runs is None:
+                    print("  the test was left out: no helper finished it", flush=True)
+                    return
             line[f"a{ascension}"] = score(runs)
             print("  test " + show(f"ascension {ascension}", line[f"a{ascension}"]), flush=True)
         with open(folder / "tests.jsonl", "a") as f:
@@ -195,25 +238,37 @@ def main():
     began = last_save = last_test = time.time()
     before, start = seconds, step
     problems, notes = {}, []
+
+    def over():
+        return stop.exists() or 0 < args.minutes * 60 <= time.time() - began
+
     try:
-        while (args.minutes == 0 or time.time() - began < args.minutes * 60) and not stop.exists():
+        while not over():
             t0 = time.time()
             weights = net.flat()
-            share = args.decisions // args.workers
+            share = args.decisions // max(1, args.workers)
             if hub:
-                hub.offer(step, "inside", weights, level, args.lam)
+                hub.offer(step, "inside", weights, level, args.lam, rules)
 
             def play(i, w):
                 w.load(weights)
                 # Only the first seed after a start counts; from there each worker takes the next ones.
                 return w.collect(share, 1 + i * 60_000_000 + start * 4000 % 50_000_000 + workers.restarts * 997, level, args.lam)
 
-            parts = workers.each(play)
-            helped = hub.take(step - 1) if hub else []  # games of the model before this one still teach well; older ones do not
+            # Games of the model before this one still teach well; older ones do not.
+            if workers:
+                parts = workers.each(play)
+                helped = hub.take(step - 1) if hub else []
+            else:
+                parts, helped = [], hub.wait(step - 1, args.decisions, over)
+                if not helped:
+                    break
             t1 = time.time()
             data = Data([q[0] for q in parts + helped], info, device)
             stats = learn(net, opt, data, args)
-            torch.cuda.synchronize()
+            settle(device)
+            if device == "mps":
+                torch.mps.empty_cache()  # every shape keeps its own memory otherwise
             if not np.isfinite(stats["value_loss"]):
                 raise SystemExit("The learning broke down (not a number). Stopped without saving; the last good save is untouched.")
             t2 = time.time()
@@ -261,8 +316,9 @@ def main():
         for k, v in q["unknownWords"].items():
             unknown[k] = unknown.get(k, 0) + v
     print(f"game errors: {sum(q['gameErrors'] for q in notes)} {next((q['firstError'][:300] for q in notes if q['firstError']), '')}, unknown words: {unknown}, "
-          f"foreign posts: {sum(q['foreignPosts'] for q in notes)}, replaced workers: {workers.restarts}", flush=True)
-    workers.stop()
+          f"foreign posts: {sum(q['foreignPosts'] for q in notes)}, replaced workers: {workers.restarts if workers else 0}", flush=True)
+    if workers:
+        workers.stop()
     if hub:
         hub.stop()
     print(f"saved after {step} rounds, {decisions:,} decisions, {seconds / 60:.1f} minutes of training", flush=True)

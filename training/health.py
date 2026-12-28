@@ -30,7 +30,10 @@ print("levels reached at hour:", {k: round(v, 1) for k, v in levels.items()})
 if (folder / "tests.jsonl").exists():
     for x in [json.loads(t) for t in open(folder / "tests.jsonl")][-3:]:
         print(f"test at {x['decisions'] / 1e6:.0f} M: " + "; ".join(f"A{k[1:]} won {v['win']:.1%}, act 1 {v['act1']:.1%}, act 2 {v['act2']:.1%}, floor {v['floor']:.1f}, {v['runs']} runs" for k, v in x.items() if isinstance(v, dict)))
-gpu = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu,fan.speed,power.draw,memory.used", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
+try:
+    gpu = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu,fan.speed,power.draw,memory.used", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
+except OSError:
+    gpu = "not shown on this computer"
 print(f"graphics card (temperature, fan, power, memory): {gpu};  largest game copy {last['memory_mb']} MB;  broken runs {last['broken']}")
 problems = {}
 for f in (LAB / "logs").glob(f"{run}-worker*.log"):

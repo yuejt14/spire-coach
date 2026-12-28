@@ -6,6 +6,7 @@ import os
 import platform
 import socket
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -16,7 +17,7 @@ HOME = LAB.parent
 HALF = ("card_data", "enemy_data", "power_amounts", "relic_amounts", "option_data", "globals")
 WRONG = ("This PC and the main PC do not have the same version of the game or of this helper. "
          "Update the game in Steam and delete the folder lab\\game here, or download the newest helper.")
-SETTINGS = HOME / "helper-settings.json"
+SETTINGS = Path(os.environ.get("HELPER_SETTINGS", HOME / "helper-settings.json"))
 
 
 class Line:
@@ -32,7 +33,7 @@ class Line:
         for host in list(self.hosts):
             try:
                 answer = self._ask(host, method, path, body)
-                self.hosts.sort(key=lambda h: h != host)  # the one that works goes first
+                self.hosts = [host] + [h for h in self.hosts if h != host]  # the one that works goes first
                 return answer
             except (OSError, http.client.HTTPException) as problem:
                 last = problem
@@ -47,7 +48,7 @@ class Line:
             data = answer.read()
             if answer.status == 403:
                 raise SystemExit(f"The main PC refused: {data.decode(errors='replace')}. Check the key in helper-settings.json.")
-            if answer.status not in (200, 204):
+            if answer.status not in (200, 204, 404):  # 404: an older main PC that does not know this question
                 raise OSError(f"the main PC answered {answer.status} {data[:200]!r}")
             if answer.getheader("X-Sign") != sign(self.key, "answer", when, data):
                 raise SystemExit("The answer did not come from the main PC.")
@@ -131,6 +132,25 @@ class Table:
             self.actor.stop()
 
 
+def examine(table, line, version):
+    """Plays its share of a test, if the main computer wants one. Every game copy asks for the next few runs by itself."""
+    def go(i, w):
+        done = 0
+        while not (HOME / "STOP").exists():
+            piece = patient(lambda: line.ask("GET", f"/test/{version}"), "Asking for tests")
+            if piece is None:
+                break
+            piece, _ = unpack(piece)
+            runs, _ = w.test(0, piece["ascension"], piece["seed"], piece["count"])
+            parcel = pack(piece, dict(runs=runs))
+            patient(lambda: line.ask("POST", "/test", parcel), "Sending a test")
+            done += piece["count"]
+        return done
+    done = sum(table.workers.each(go))
+    if done:
+        say(f"{done} test runs played for model {version}")
+
+
 def main():
     settings = prepare()
     line = Line(settings)
@@ -160,6 +180,7 @@ def main():
                 say("Connected. No training is running on the main PC yet; waiting.")
                 time.sleep(5)
                 continue
+            examine(table, line, order["version"])
             t, count = time.time(), len(table.workers.all)
             share = max(256, int(settings.get("decisions_per_delivery", 32768)) // count)
             parts = table.workers.each(lambda i, w: w.collect(share, first + i % 64 * 1_000_000 + table.workers.restarts * 997, order["level"], order["lam"]))

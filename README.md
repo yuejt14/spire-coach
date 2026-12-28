@@ -20,3 +20,14 @@ Needs Windows, an NVIDIA graphics card, the .NET 9 SDK, and Python 3.13 with num
 Download the helper from Releases, unpack it, and double-click `start-helper.cmd`. It asks for the address and key that `show-join-info.cmd` shows on the main PC.
 Start the training on the main PC with `--helpers`. `lab\hub.json` holds the port, the key, and whether other PCs may connect (`listen`: `127.0.0.1` = no, `0.0.0.0` = yes); the firewall must let them in too.
 Helpers can come and go at any time.
+
+## A main computer without the game (for example a Mac)
+It only learns; the helper PCs play the games and the tests. It needs this repository and Python 3.12 or newer with numpy and PyTorch in `lab/venv`.
+A training is started on a PC with the game, and then moved:
+1. On the PC that has it: `stop-training.cmd`, then `lab\venv\Scripts\python training\move.py give regent`.
+2. On the new main computer: `lab/venv/bin/python training/move.py fetch regent`. It asks for the address and the key that `show-join-info.cmd` shows.
+3. `lab/venv/bin/python training/same_learning.py check` compares the learning with the old computer's (made there with `same_learning.py record regent`).
+4. `./start-training.sh` starts or continues, `./stop-training.sh` stops and saves.
+5. Put the new main computer's address into `main_pc` in every `helper-settings.json`. A list such as `["address 1", "address 2"]` lets helpers follow the training to whichever computer runs it.
+
+The same steps in the other direction bring it back.

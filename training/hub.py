@@ -65,6 +65,7 @@ class Hub:
         self.lab, self.info = lab, info
         self.lock = threading.Lock()
         self.order, self.model, self.games, self.helpers = None, b"", [], {}
+        self.exam, self.parcel, self.fetched = None, None, False
         self.numbers = lab / "helpers.json"  # each PC keeps its number, so no two ever play the same runs
         self.known = json.loads(self.numbers.read_text()) if self.numbers.exists() else {}
         hub = self
@@ -90,9 +91,10 @@ class Hub:
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def offer(self, version, design, weights, level, lam):
+    def offer(self, version, design, weights, level, lam, rules=None):
+        """rules: for a main computer without the game, the ones the training was started with."""
         with self.lock:
-            self.order = dict(version=version, design=design, level=level, lam=lam, rules=fingerprint(self.lab, design), hub=VERSION)
+            self.order = dict(version=version, design=design, level=level, lam=lam, rules=rules or fingerprint(self.lab, design), hub=VERSION)
             self.model = pack(self.order, dict(weights=weights))
 
     def take(self, oldest):
@@ -100,6 +102,50 @@ class Hub:
         with self.lock:
             games, self.games = self.games, []
         return [g[1:] for g in games if g[0] >= oldest]
+
+    def wait(self, oldest, least, over):
+        """For a main computer that plays nothing itself: the next round of games, as soon as there are enough. None if the training is over first."""
+        games, count, told = [], 0, time.time()
+        while count < least:
+            if over():
+                return None
+            new = self.take(oldest)
+            games += new
+            count += sum(len(g[0]["actions"]) for g in new)
+            if new:
+                told = time.time()
+            elif time.time() - told > 300:
+                print("waiting for a helper to play", flush=True)
+                told = time.time()
+            time.sleep(0.2)
+        while len(games) > 1 and count - len(games[0][0]["actions"]) >= 2 * least:  # more than this computer can study: leave out the oldest
+            count -= len(games.pop(0)[0]["actions"])
+        return games
+
+    def test(self, ascension, first_seed, count, over, piece=10):
+        """Lets the helpers play numbered test runs with the model on offer. The runs are the same however many helpers share them."""
+        seeds = range(first_seed, first_seed + count, piece)
+        with self.lock:
+            exam = self.exam = dict(version=self.order["version"], ascension=ascension, todo=[(s, min(piece, first_seed + count - s)) for s in seeds], given={}, done={}, news=time.time())
+        while len(exam["done"]) < len(seeds) and not over() and time.time() - exam["news"] < 600:
+            time.sleep(0.2)
+        with self.lock:
+            self.exam = None
+        return np.concatenate([exam["done"][s] for s in seeds]) if len(exam["done"]) == len(seeds) else None
+
+    def _next_piece(self, version):
+        exam, now = self.exam, time.time()
+        if exam is None or exam["version"] != version:
+            return None
+        if exam["todo"]:
+            seed, count = exam["todo"].pop(0)
+        else:  # a helper that left took its piece along: someone else plays it
+            late = [(s, c) for s, (c, when) in exam["given"].items() if s not in exam["done"] and now - when > 180]
+            if not late:
+                return None
+            seed, count = late[0]
+        exam["given"][seed] = (count, now)
+        return dict(version=version, ascension=exam["ascension"], seed=seed, count=count)
 
     def status(self):
         now = time.time()
@@ -140,9 +186,31 @@ class Hub:
                 if self.order is None or self.order["version"] == int(path[7:]):
                     return 204, b""
                 return 200, self.model
+        if path.startswith("/test/"):
+            with self.lock:
+                piece = self._next_piece(int(path[6:]))
+            return (200, pack(piece)) if piece else (204, b"")
+        if path == "/test":
+            info, arrays = unpack(body)
+            runs = arrays["runs"]
+            if runs.ndim != 2 or runs.dtype != np.float32 or not np.isfinite(runs).all():
+                raise ValueError("this test is damaged")
+            with self.lock:
+                exam = self.exam
+                if exam and (exam["version"], exam["ascension"]) == (info["version"], info["ascension"]) and info["seed"] in exam["given"]:
+                    exam["done"][info["seed"]] = runs
+                    exam["news"] = time.time()
+            return 200, b"ok"
+        if path == "/run":
+            if self.parcel is None:
+                return 204, b""
+            return 200, self.parcel
+        if path == "/fetched":
+            self.fetched = self.parcel is not None
+            return 200, b"ok"
         if path == "/games":
             info, arrays = unpack(body)
-            batch = {k[2:]: v.astype(np.float32) if v.dtype == np.float16 else v for k, v in arrays.items() if k.startswith("b.")}
+            batch = {k[2:]: v.astype(np.float32) if v.dtype == np.float16 else v.astype(np.int32) if v.dtype == np.int16 else v for k, v in arrays.items() if k.startswith("b.")}
             count = len(batch["actions"])
             if len(batch["counts"]) != 8 * count or not all(np.isfinite(v).all() for v in batch.values() if v.dtype == np.float32):
                 raise ValueError("these games are damaged")
