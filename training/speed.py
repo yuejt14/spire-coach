@@ -16,11 +16,23 @@ INFO = dict(cardRows=1261, marks=range(35), powers=range(284), monsters=range(12
 GROUPS = dict(card=(4.6, 40), enemy=(1.1, 5), relic=(7.0, 24), power=(3.2, 20), pile=(33.8, 110), option=(5.6, 60), word=(1.4, 5), link=(4.3, 45))  # average and most per decision
 
 
-def decisions(n, info, device):
-    """n made-up decisions, padded like the real ones."""
+def pieces(n, info, device, budget):
+    """n made-up decisions, cut like in the real training: similar sizes together, so little time goes into padding."""
     counts = {}
     for name, (average, most) in GROUPS.items():
         counts[name] = torch.distributions.Exponential(1 / average).sample((n,)).round().clamp(1 if name == "option" else 0, most).long()
+    places = 1 + sum(counts[k] for k in ("card", "enemy", "relic", "pile", "option", "word"))
+    order = torch.argsort(places, descending=True)
+    out, start = [], 0
+    while start < n:
+        end = min(n, start + max(1, budget // int(places[order[start]])))
+        out.append(decisions({k: v[order[start:end]] for k, v in counts.items()}, info, device))
+        start = end
+    return out
+
+
+def decisions(counts, info, device):
+    n = len(counts["card"])
     wide = {k: int(v.max().clamp(min=1)) for k, v in counts.items()}
     mask = {k: torch.arange(wide[k]) < counts[k].unsqueeze(1) for k in GROUPS}
     ids = lambda group, most: torch.randint(0, most, (n, wide[group])) * mask[group]
@@ -42,14 +54,14 @@ def wait(device):
         getattr(torch, device).synchronize()
 
 
-def measure(name, net, pieces, per_step, device, seconds):
+def measure(name, net, parts, per_step, device, seconds):
     """Learning steps like the real ones: forwards, backwards and an update of the weights. Returns decisions per second of the best third."""
     opt = torch.optim.Adam(net.parameters(), lr=1e-5)
     speeds, began = [], time.perf_counter()
     while time.perf_counter() - began < seconds or len(speeds) < 4:
         t = time.perf_counter()
         opt.zero_grad(set_to_none=True)
-        for b in pieces:
+        for b in parts:
             with torch.autocast(device, torch.bfloat16):
                 scores, value, win = net(b)
             logs = torch.log_softmax(scores.float(), -1)
@@ -76,9 +88,8 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = True
     torch.manual_seed(1)
     batch = a.batch
-    for name, make, piece in (("small (today's training)", RunNet, batch), ("summary design", DESIGNS["summary"], batch), ("card-by-card design", DESIGNS["cards"], min(batch, 512))):
-        pieces = [decisions(piece, INFO, a.device) for _ in range(batch // piece)]
-        measure(name, make(INFO).to(a.device), pieces, batch, a.device, a.seconds)
+    for name, make in (("small (today's training)", RunNet), ("summary design", DESIGNS["summary"]), ("card-by-card design", DESIGNS["cards"])):
+        measure(name, make(INFO).to(a.device), pieces(batch, INFO, a.device, getattr(make, "budget", 1 << 30)), batch, a.device, a.seconds)
 
 
 if __name__ == "__main__":
