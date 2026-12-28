@@ -2,20 +2,28 @@
   On the computer that has it (after stopping it):  python move.py give RUN
   On the computer that gets it:                     python move.py fetch RUN     (asks for the address and the key; show-join-info.cmd shows both)
 Single files from the lab folder are only copied:   python move.py lend FILE ...  and on the other computer  python move.py borrow
+The game's own files, to a computer that cannot install the Windows version (such as a Mac), go the other way round, so that the sending PC
+needs no opening in its firewall: on the computer that gets them  python move.py take-game,  then on the PC that has them  python move.py send-game --address ADDRESS
 Everything is signed with the same key the helpers use. The old computer keeps its copy, marked MOVED so that it is not continued twice by mistake."""
 import argparse
+import hashlib
+import hmac
 import json
 import os
+import platform
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from helper import Line
-from hub import Hub, fingerprint, pack, unpack
+from hub import Hub, fingerprint, pack, sign, unpack
 from train import alone
-from worker import LAB
+from worker import DOTNET, LAB
+
+GAME_PORT = 8792  # beside the hub's, so that a running training is not disturbed
 
 FILES = ("latest.pt", "log.jsonl", "tests.jsonl")
 
@@ -111,20 +119,110 @@ def fetch(run, settings, address):
     print(f"{run} is here now, with {info['decisions']:,} decisions.")
 
 
+def game_files():
+    """The game's files in lab/game, without the copy of .NET that the Windows version brings along: the other computer has its own."""
+    runtime = {f.name.lower() for f in (Path(DOTNET).parent / "shared" / "Microsoft.NETCore.App").glob("*/*") if f.is_file()}
+    root = LAB / "game"
+    return {f.relative_to(root).as_posix(): f for f in sorted(root.rglob("*")) if f.is_file() and f.name.lower() not in runtime}
+
+
+def send_game(settings, address):
+    """Sends the game's files to a computer that waits with take-game. Signed with the helpers' key; the files themselves are not secret, only private."""
+    files = game_files()
+    if "sts2.dll" not in files:
+        raise SystemExit("lab/game holds no sts2.dll. Run get_game.py first.")
+    chosen = json.loads(settings.read_text(encoding="utf-8-sig"))  # the helper's settings file or the hub's
+    sums = {name: hashlib.sha256(f.read_bytes()).hexdigest() for name, f in files.items()}
+    body = pack(dict(game=True, sums=sums), {name: np.frombuffer(f.read_bytes(), np.uint8) for name, f in files.items()})
+    print(f"{len(files)} files, {sum(f.stat().st_size for f in files.values()) / 1e6:.1f} MB, parcel sha256 {hashlib.sha256(body).hexdigest()}, sts2.dll sha256 {sums['sts2.dll']}", flush=True)
+    host, _, port = address.partition(":")
+    line = Line(dict(main_pc=[host], port=int(port or GAME_PORT), key=chosen["key"], name=platform.node()))
+    answer = line.ask("POST", "/game", body)
+    print((answer or b"no answer").decode(errors="replace"))
+
+
+def take_game(settings, port):
+    """Waits for one parcel of game files from send-game, then stops. Writes only into lab/game, which must not exist yet, and never outside it."""
+    key = json.loads(settings.read_text(encoding="utf-8-sig"))["key"]
+    target = LAB / "game"
+    if target.exists():
+        raise SystemExit(f"{target} exists already and stays as it is. Move it aside first if it should be replaced.")
+    done = []
+
+    class Desk(BaseHTTPRequestHandler):
+        def do_POST(self):
+            name, when = self.headers.get("X-Name", "")[:40], self.headers.get("X-Time", "0")
+            size = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(size) if 0 < size <= 1 << 28 else b""
+            code, out = 200, b""
+            if self.path != "/game" or not hmac.compare_digest(self.headers.get("X-Sign", ""), sign(key, "POST", self.path, name, when, body)):
+                code, out = 403, b"wrong key"
+            elif abs(time.time() - float(when)) > 900:
+                code, out = 403, b"the clocks of the two PCs differ by more than 15 minutes"
+            else:
+                try:
+                    out = keep(body).encode()
+                    done.append(name)
+                except (ValueError, KeyError, OSError) as problem:
+                    code, out = 400, str(problem).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(out)))
+            if code != 403:
+                self.send_header("X-Sign", sign(key, "answer", when, out))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *args):
+            pass
+
+    def keep(body):
+        info, parts = unpack(body)
+        if not info.get("game") or "sts2.dll" not in parts or set(parts) != set(info["sums"]):
+            raise ValueError("not a parcel of game files")
+        new = target.with_name("game-new")
+        if new.exists():
+            raise ValueError(f"{new} exists already")
+        for name in parts:
+            if name.startswith(("/", "\\")) or ".." in Path(name).parts or not (new / name).resolve().is_relative_to(new.resolve()):
+                raise ValueError(f"{name} would land outside the game folder")
+        for name, content in parts.items():
+            if hashlib.sha256(content.tobytes()).hexdigest() != info["sums"][name]:
+                raise ValueError(f"{name} arrived damaged")
+        for name, content in parts.items():
+            path = new / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content.tobytes())
+        new.rename(target)  # only a complete folder gets the real name
+        text = f"{len(parts)} files kept in lab/game, sts2.dll sha256 {info['sums']['sts2.dll']}"
+        print(text, flush=True)
+        return text
+
+    server = HTTPServer(("0.0.0.0", port), Desk)
+    print(f"waiting for the game's files on port {port} (send-game on the other PC). Ctrl+C to stop.", flush=True)
+    while not done:
+        server.handle_request()
+    server.server_close()
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("what", choices=("give", "fetch", "lend", "borrow"))
+    p.add_argument("what", choices=("give", "fetch", "lend", "borrow", "send-game", "take-game"))
     p.add_argument("names", nargs="*", help="the run, or the files to lend")
     p.add_argument("--address")
     p.add_argument("--hub", type=Path, default=LAB / "hub.json")
+    p.add_argument("--port", type=int, default=GAME_PORT, help="for take-game")
     a = p.parse_args()
-    if a.what in ("give", "fetch") and len(a.names) != 1 or a.what == "lend" and not a.names or a.what == "borrow" and not a.address:
-        p.error("give and fetch need the name of one run, lend needs files, borrow needs --address")
+    if a.what in ("give", "fetch") and len(a.names) != 1 or a.what == "lend" and not a.names or a.what in ("borrow", "send-game") and not a.address:
+        p.error("give and fetch need the name of one run, lend needs files, borrow and send-game need --address")
     if a.what == "give":
         give(a.names[0], a.hub)
     elif a.what == "fetch":
         fetch(a.names[0], a.hub, a.address)
     elif a.what == "lend":
         lend(a.names, a.hub)
+    elif a.what == "send-game":
+        send_game(a.hub, a.address)
+    elif a.what == "take-game":
+        take_game(a.hub, a.port)
     else:
         borrow(a.hub, a.address)
