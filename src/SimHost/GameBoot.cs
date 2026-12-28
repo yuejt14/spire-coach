@@ -129,7 +129,7 @@ public static class GameBoot
         if (logLevel != LogLevel.Error) return false;
         if (IsHarmless(text)) { Harmless++; return false; }
         GameErrors++;
-        FirstGameError ??= Where == "" ? text : $"{text} [{Where}]";
+        FirstGameError ??= Where == "" ? text : $"[{Where}] {text}";  // in front, so that a shortened message still has it
         var kind = Numbers.Replace(text.Split('\n')[0], "");
         Errors[kind] = Errors.GetValueOrDefault(kind) + 1;
         return false;
