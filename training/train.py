@@ -2,6 +2,7 @@
 
 Long training is started and stopped only by the user: start-training.cmd and stop-training.cmd."""
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -215,6 +216,7 @@ def main():
     p.add_argument("--save-minutes", type=float, default=2)
     p.add_argument("--test-minutes", type=float, default=30)
     p.add_argument("--test-runs", type=int, default=480)
+    p.add_argument("--average", type=float, default=0.05, help="tests play an average of the model's recent selves: how far it moves to the newest each round")
     args = p.parse_args()
 
     folder = LAB / "runs" / args.run
@@ -243,11 +245,13 @@ def main():
     shelf = Shelf(folder / "lessons", args.lessons) if args.lessons else None
     net = RunNet(info).to(device)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr, eps=1e-5)
+    steady = copy.deepcopy(net)  # the average of its recent selves; it plays the tests, the newest model plays to learn
     step, decisions, seconds, level, recent = 0, 0, 0.0, 0, []
     if old:
         if any(old["info"][k] != info[k] for k in VOCABULARY):
             raise SystemExit("The game's cards, monsters or events changed since this run was saved.")
         net.load_state_dict(old["net"])
+        steady.load_state_dict(old.get("steady", old["net"]))  # saves from before the average start from the model itself
         opt.load_state_dict(old["opt"])
         for group in opt.param_groups:
             group["lr"] = args.lr
@@ -257,7 +261,7 @@ def main():
     def save():
         # Write next to the old file first, so a crash can never leave a broken save.
         new = folder / "latest.tmp"
-        torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), info=info, rules=rules, step=step, decisions=decisions, seconds=seconds, level=level, recent=recent), new)
+        torch.save(dict(net=net.state_dict(), steady=steady.state_dict(), opt=opt.state_dict(), info=info, rules=rules, step=step, decisions=decisions, seconds=seconds, level=level, recent=recent), new)
         new.replace(saved)
 
     # Only the first seed after a start counts; from there each worker takes the next ones.
@@ -265,32 +269,39 @@ def main():
     alternate = workers and not args.nonstop  # play, then learn, then play
     players = Players(workers, hub, first) if args.nonstop else None
 
-    def show_model(weights):
-        hub.offer(step, "inside", weights, level, args.lam, rules)
+    def show_model(weights, version=None):
+        version = step if version is None else version
+        hub.offer(version, "inside", weights, level, args.lam, rules)
         if players:
-            players.offer(step, weights, level, args.lam)
+            players.offer(version, weights, level, args.lam)
 
     def test():
-        weights = net.flat()
+        weights = steady.flat()
         if alternate:
             workers.each(lambda i, w: w.load(weights))
         else:
-            show_model(weights)
-        line = {"step": step, "decisions": decisions, "seconds": round(seconds), "level": level}
+            # Under a version of its own: games played meanwhile are left out of the learning (they are older than any round),
+            # and the helpers fetch the newest model again afterwards.
+            show_model(weights, -2 - step)  # -1 is what a helper that knows no model yet asks about
+        line = {"step": step, "decisions": decisions, "seconds": round(seconds), "level": level, "averaged": args.average}
+        tested = False
         for ascension in sorted({level, 10}):
             if stop.exists():  # told to stop: do not keep the user waiting for a test
-                return
+                print("  the rest of the test was left out: told to stop", flush=True)
+                break
             if alternate:
                 runs, _ = workers.test(0, ascension, 900_000_000, args.test_runs)
             else:
                 runs = hub.test(ascension, 900_000_000, args.test_runs, stop.exists)
                 if runs is None:
-                    print("  the test was left out: no helper finished it", flush=True)
-                    return
+                    print("  the rest of the test was left out: " + ("told to stop" if stop.exists() else "no helper finished it"), flush=True)
+                    break
             line[f"a{ascension}"] = score(runs)
+            tested = True
             print("  test " + show(f"ascension {ascension}", line[f"a{ascension}"]), flush=True)
-        with open(folder / "tests.jsonl", "a") as f:
-            f.write(json.dumps(line) + "\n")
+        if tested:  # what was finished is kept, even when the rest was not
+            with open(folder / "tests.jsonl", "a") as f:
+                f.write(json.dumps(line) + "\n")
 
     began = last_save = last_test = time.time()
     before, start = seconds, step
@@ -326,6 +337,9 @@ def main():
                 shelf.put(step, [q[0] for q in helped + parts])
             data = Data([q[0] for q in parts + helped], info, device)
             stats = learn(net, opt, data, args)
+            with torch.no_grad():
+                for a, b in zip(steady.parameters(), net.parameters()):
+                    a.lerp_(b, args.average)
             settle(device)
             if device == "mps":
                 torch.mps.empty_cache()  # every shape keeps its own memory otherwise
