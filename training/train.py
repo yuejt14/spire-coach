@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -141,6 +142,49 @@ def learn(net, opt, data, args):
                 epochs=epoch + 1, run_share=(~data.fight).float().mean().item())
 
 
+class Players:
+    """The game copies of this computer, playing without a break while it learns, always with the newest model. They hand in their games like the helpers do."""
+
+    def __init__(self, workers, hub, lam, first, share=4096):
+        self.workers, self.hub, self.lam, self.first, self.share = workers, hub, lam, first, share
+        self.model, self.ended, self.problem = None, False, None
+        self.threads = [threading.Thread(target=self._play, args=(i,), daemon=True) for i in range(len(workers.all))]
+
+    def offer(self, version, weights, level):
+        self.model = version, weights, level
+        if not self.threads[0].ident:
+            for t in self.threads:
+                t.start()
+
+    def _play(self, i):
+        have = None  # which model this copy knows; a new copy knows none
+        try:
+            while not self.ended:
+                version, weights, level = self.model
+                copy, piece = self.workers.all[i], self.hub.piece(version)
+
+                def go(_, w):
+                    if have != (version, w):
+                        w.load(weights)
+                    if piece:
+                        return w.test(0, piece["ascension"], piece["seed"], piece["count"])
+                    return w.collect(self.share, self.first(i), level, self.lam)
+                answer = self.workers.one(i, go)
+                have = (version, copy) if answer else None
+                if answer and piece:
+                    self.hub.done(piece, answer[0])
+                elif answer:
+                    self.hub.put(version, answer[0], answer[1], [answer[2]], own=True)
+        except Exception as problem:  # noqa: BLE001 - shown by the training, which cannot go on without its games
+            self.problem = problem
+
+    def stop(self):
+        self.ended = True
+        for t in self.threads:
+            if t.ident:
+                t.join(60)
+
+
 def score(runs):
     won = runs[:, COL["won"]]
     return dict(runs=len(runs), win=float(won.mean()), act1=float(((runs[:, COL["act"]] > 1) | (won > 0)).mean()), act2=float(((runs[:, COL["act"]] > 2) | (won > 0)).mean()),
@@ -169,6 +213,7 @@ def main():
     p.add_argument("--quiet", action="store_true", help="run the game copies in low-power mode")
     p.add_argument("--helpers", action="store_true", help="let other PCs play along (helper.py); any number, coming and going as they like")
     p.add_argument("--hub", type=Path, help="another settings file than lab/hub.json, to try something beside a running training")
+    p.add_argument("--nonstop", action="store_true", help="keep playing while learning; part of the games then come from the model of the round before. --decisions counts the helpers' games too")
     p.add_argument("--save-minutes", type=float, default=2)
     p.add_argument("--test-minutes", type=float, default=30)
     p.add_argument("--test-runs", type=int, default=480)
@@ -193,6 +238,8 @@ def main():
         if not args.helpers or not old or "rules" not in old:
             raise SystemExit("Without games of its own, this computer needs --helpers and a training that was moved here with move.py.")
         workers, info, rules = None, old["info"], old["rules"]
+    if args.nonstop and not (args.workers and args.helpers):
+        raise SystemExit("--nonstop needs games on this computer and --helpers.")
     hub = Hub(args.hub or LAB / "hub.json", LAB, info) if args.helpers else None
     net = RunNet(info).to(device)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr, eps=1e-5)
@@ -213,17 +260,27 @@ def main():
         torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), info=info, rules=rules, step=step, decisions=decisions, seconds=seconds, level=level, recent=recent), new)
         new.replace(saved)
 
+    # Only the first seed after a start counts; from there each worker takes the next ones.
+    first = lambda i: 1 + i * 60_000_000 + start * 4000 % 50_000_000 + workers.restarts * 997
+    alternate = workers and not args.nonstop  # play, then learn, then play
+    players = Players(workers, hub, args.lam, first) if args.nonstop else None
+
+    def show_model(weights):
+        hub.offer(step, "inside", weights, level, args.lam, rules)
+        if players:
+            players.offer(step, weights, level)
+
     def test():
         weights = net.flat()
-        if workers:
+        if alternate:
             workers.each(lambda i, w: w.load(weights))
         else:
-            hub.offer(step, "inside", weights, level, args.lam, rules)
+            show_model(weights)
         line = {"step": step, "decisions": decisions, "seconds": round(seconds), "level": level}
         for ascension in sorted({level, 10}):
             if stop.exists():  # told to stop: do not keep the user waiting for a test
                 return
-            if workers:
+            if alternate:
                 runs, _ = workers.test(0, ascension, 900_000_000, args.test_runs)
             else:
                 runs = hub.test(ascension, 900_000_000, args.test_runs, stop.exists)
@@ -240,6 +297,8 @@ def main():
     problems, notes = {}, []
 
     def over():
+        if players and players.problem:
+            raise players.problem
         return stop.exists() or 0 < args.minutes * 60 <= time.time() - began
 
     try:
@@ -248,15 +307,14 @@ def main():
             weights = net.flat()
             share = args.decisions // max(1, args.workers)
             if hub:
-                hub.offer(step, "inside", weights, level, args.lam, rules)
+                show_model(weights)
 
             def play(i, w):
                 w.load(weights)
-                # Only the first seed after a start counts; from there each worker takes the next ones.
-                return w.collect(share, 1 + i * 60_000_000 + start * 4000 % 50_000_000 + workers.restarts * 997, level, args.lam)
+                return w.collect(share, first(i), level, args.lam)
 
             # Games of the model before this one still teach well; older ones do not.
-            if workers:
+            if alternate:
                 parts = workers.each(play)
                 helped = hub.take(step - 1) if hub else []
             else:
@@ -287,7 +345,7 @@ def main():
             if len(runs):
                 line |= score(runs)
             if hub:
-                line |= dict(helped=sum(len(q[0]["actions"]) for q in helped), helpers=hub.status())
+                line |= dict(helped=sum(len(q[0]["actions"]) for q in helped if not q[3]), helpers=hub.status())
             with open(folder / "log.jsonl", "a") as f:
                 f.write(json.dumps(line) + "\n")
             if step % 10 == 0 or step - start < 4:
@@ -317,6 +375,8 @@ def main():
             unknown[k] = unknown.get(k, 0) + v
     print(f"game errors: {sum(q['gameErrors'] for q in notes)} {next((q['firstError'][:300] for q in notes if q['firstError']), '')}, unknown words: {unknown}, "
           f"foreign posts: {sum(q['foreignPosts'] for q in notes)}, replaced workers: {workers.restarts if workers else 0}", flush=True)
+    if players:
+        players.stop()
     if workers:
         workers.stop()
     if hub:

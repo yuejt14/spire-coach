@@ -87,8 +87,11 @@ class Hub:
             def log_message(self, *args):
                 pass
 
-        self.server = ThreadingHTTPServer((chosen["listen"], self.port), Desk)
-        self.server.daemon_threads = True
+        class Server(ThreadingHTTPServer):
+            request_queue_size = 128  # the usual 5 is too few when every game copy of a helper asks at once
+            daemon_threads = True
+
+        self.server = Server((chosen["listen"], self.port), Desk)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def offer(self, version, design, weights, level, lam, rules=None):
@@ -102,6 +105,14 @@ class Hub:
         with self.lock:
             games, self.games = self.games, []
         return [g[1:] for g in games if g[0] >= oldest]
+
+    def put(self, version, batch, runs, notes, own=False):
+        """Games to learn from. own: played on this computer."""
+        with self.lock:
+            self.games.append((version, batch, runs, notes, own))
+            waiting = sum(len(g[1]["actions"]) for g in self.games)
+            while waiting > 1 << 21:  # should the training pause, only the newest are worth keeping
+                waiting -= len(self.games.pop(0)[1]["actions"])
 
     def wait(self, oldest, least, over):
         """For a main computer that plays nothing itself: the next round of games, as soon as there are enough. None if the training is over first."""
@@ -132,6 +143,17 @@ class Hub:
         with self.lock:
             self.exam = None
         return np.concatenate([exam["done"][s] for s in seeds]) if len(exam["done"]) == len(seeds) else None
+
+    def piece(self, version):
+        with self.lock:
+            return self._next_piece(version)
+
+    def done(self, piece, runs):
+        with self.lock:
+            exam = self.exam
+            if exam and (exam["version"], exam["ascension"]) == (piece["version"], piece["ascension"]) and piece["seed"] in exam["given"]:
+                exam["done"][piece["seed"]] = runs
+                exam["news"] = time.time()
 
     def _next_piece(self, version):
         exam, now = self.exam, time.time()
@@ -187,19 +209,14 @@ class Hub:
                     return 204, b""
                 return 200, self.model
         if path.startswith("/test/"):
-            with self.lock:
-                piece = self._next_piece(int(path[6:]))
+            piece = self.piece(int(path[6:]))
             return (200, pack(piece)) if piece else (204, b"")
         if path == "/test":
             info, arrays = unpack(body)
             runs = arrays["runs"]
             if runs.ndim != 2 or runs.dtype != np.float32 or not np.isfinite(runs).all():
                 raise ValueError("this test is damaged")
-            with self.lock:
-                exam = self.exam
-                if exam and (exam["version"], exam["ascension"]) == (info["version"], info["ascension"]) and info["seed"] in exam["given"]:
-                    exam["done"][info["seed"]] = runs
-                    exam["news"] = time.time()
+            self.done(info, runs)
             return 200, b"ok"
         if path == "/run":
             if self.parcel is None:
@@ -214,9 +231,8 @@ class Hub:
             count = len(batch["actions"])
             if len(batch["counts"]) != 8 * count or not all(np.isfinite(v).all() for v in batch.values() if v.dtype == np.float32):
                 raise ValueError("these games are damaged")
+            self.put(int(info["version"]), batch, arrays["runs"], info["notes"])
             with self.lock:
-                self.games.append((int(info["version"]), batch, arrays["runs"], info["notes"]))
-                del self.games[:-64]  # should the training pause, only the newest are worth keeping
                 helper["decisions"] += count
                 helper["speed"] = float(info["speed"])
             return 200, b"ok"

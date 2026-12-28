@@ -132,18 +132,20 @@ class Workers:
         self.info = self.all[0].info
         self.restarts = 0
 
+    def one(self, i, call):
+        """Asks one worker. If it stops answering it is replaced, and only this answer is lost."""
+        try:
+            return call(i, self.all[i])
+        except (RuntimeError, OSError, struct.error) as problem:
+            self.restarts += 1
+            print(f"worker {i} was replaced: {problem}", flush=True)
+            self.all[i].process.kill()
+            self.all[i] = Worker(i, self.name, self.quiet, self.actor)
+            return None
+
     def each(self, call):
-        """Asks all workers at once. One that stops answering is replaced, and only its share of this round is lost."""
-        def safe(i):
-            try:
-                return call(i, self.all[i])
-            except (RuntimeError, OSError, struct.error) as problem:
-                self.restarts += 1
-                print(f"worker {i} was replaced: {problem}", flush=True)
-                self.all[i].process.kill()
-                self.all[i] = Worker(i, self.name, self.quiet, self.actor)
-                return None
-        return [r for r in self.pool.map(safe, range(len(self.all))) if r is not None]
+        """Asks all workers at once."""
+        return [r for r in self.pool.map(lambda i: self.one(i, call), range(len(self.all))) if r is not None]
 
     def test(self, player, ascension, first_seed, count):
         """Plays the same numbered runs however many workers share them."""

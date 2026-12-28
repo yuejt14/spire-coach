@@ -30,19 +30,22 @@ class Line:
         self.name = settings.get("name") or platform.node()
 
     def ask(self, method, path, body=b""):
-        for host in list(self.hosts):
+        hosts, problems = list(self.hosts), []
+        for host in hosts[:1] * 2 + hosts[1:]:  # the one that worked last gets a second chance before the others are tried
             try:
                 answer = self._ask(host, method, path, body)
-                self.hosts = [host] + [h for h in self.hosts if h != host]  # the one that works goes first
+                self.hosts = [host] + [h for h in hosts if h != host]  # the one that works goes first
                 return answer
             except (OSError, http.client.HTTPException) as problem:
-                last = problem
-        raise last
+                problems.append(f"{host}: {problem or type(problem).__name__}")
+        raise OSError("; ".join(problems))
 
     def _ask(self, host, method, path, body):
         when = str(int(time.time()))
-        link = http.client.HTTPConnection(host, self.port, timeout=60)
+        link = http.client.HTTPConnection(host, self.port, timeout=4)  # a computer at home answers at once or is off
         try:
+            link.connect()
+            link.sock.settimeout(60)  # but it may need a while for its answer
             link.request(method, path, body, {"X-Name": self.name, "X-Time": when, "X-Sign": sign(self.key, method, path, self.name, when, body)})
             answer = link.getresponse()
             data = answer.read()
@@ -134,10 +137,15 @@ class Table:
 
 def examine(table, line, version):
     """Plays its share of a test, if the main computer wants one. Every game copy asks for the next few runs by itself."""
+    ask = lambda: patient(lambda: line.ask("GET", f"/test/{version}"), "Asking for tests")
+    waiting = [ask()]  # one question for all; most of the time there is no test
+    if waiting[0] is None:
+        return
+
     def go(i, w):
         done = 0
         while not (HOME / "STOP").exists():
-            piece = patient(lambda: line.ask("GET", f"/test/{version}"), "Asking for tests")
+            piece = waiting.pop() if i == 0 and waiting else ask()
             if piece is None:
                 break
             piece, _ = unpack(piece)
