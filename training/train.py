@@ -7,13 +7,14 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from hub import Hub, fingerprint
+from hub import Hub, fingerprint, smaller
 from model import RunNet
 from worker import LAB, RESULT, Players, Workers
 
@@ -150,6 +151,36 @@ def learn(net, opt, data, args):
                 epochs=epoch + 1, run_share=(~data.fight).float().mean().item())
 
 
+class Shelf:
+    """Sets some games of every round aside, so that a bigger model can learn from them in another program. Keeps only the newest files."""
+
+    def __init__(self, folder, most):
+        self.folder, self.most, self.busy = folder, most, None
+        folder.mkdir(parents=True, exist_ok=True)
+
+    def put(self, step, batches, least=32768):
+        if self.busy and self.busy.is_alive():  # a slow disk must not hold up the training
+            return
+        some, count = [], 0
+        for b in batches:
+            if count < least:
+                some.append(b)
+                count += len(b["actions"])
+        self.busy = threading.Thread(target=self._write, args=(step, some), daemon=True)
+        self.busy.start()
+
+    def _write(self, step, some):
+        try:
+            new = self.folder / "new.tmp"
+            with open(new, "wb") as f:
+                np.savez(f, **smaller({k: np.concatenate([b[k] for b in some]) for k in some[0]}))
+            new.replace(self.folder / f"games_{step:07}.npz")  # readers see only whole files
+            for old in sorted(self.folder.glob("games_*.npz"))[:-self.most]:
+                old.unlink(missing_ok=True)
+        except OSError as problem:
+            print(f"games for lessons were not kept: {problem}", flush=True)
+
+
 def score(runs):
     won = runs[:, COL["won"]]
     return dict(runs=len(runs), win=float(won.mean()), act1=float(((runs[:, COL["act"]] > 1) | (won > 0)).mean()), act2=float(((runs[:, COL["act"]] > 2) | (won > 0)).mean()),
@@ -180,6 +211,7 @@ def main():
     p.add_argument("--helpers", action="store_true", help="let other PCs play along (helper.py); any number, coming and going as they like")
     p.add_argument("--hub", type=Path, help="another settings file than lab/hub.json, to try something beside a running training")
     p.add_argument("--nonstop", action="store_true", help="keep playing while learning; part of the games then come from the model of the round before. --decisions counts the helpers' games too")
+    p.add_argument("--lessons", type=int, default=0, help="keep games of this many rounds in the run folder, for a bigger model to learn from (about 40 MB each)")
     p.add_argument("--save-minutes", type=float, default=2)
     p.add_argument("--test-minutes", type=float, default=30)
     p.add_argument("--test-runs", type=int, default=480)
@@ -208,6 +240,7 @@ def main():
     if args.nonstop and not (args.workers and args.helpers):
         raise SystemExit("--nonstop needs games on this computer and --helpers.")
     hub = Hub(args.hub or LAB / "hub.json", LAB, info) if args.helpers else None
+    shelf = Shelf(folder / "lessons", args.lessons) if args.lessons else None
     net = RunNet(info).to(device)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr, eps=1e-5)
     step, decisions, seconds, level, recent = 0, 0, 0.0, 0, []
@@ -289,6 +322,8 @@ def main():
                 if not helped:
                     break
             t1 = time.time()
+            if shelf:
+                shelf.put(step, [q[0] for q in helped + parts])
             data = Data([q[0] for q in parts + helped], info, device)
             stats = learn(net, opt, data, args)
             settle(device)

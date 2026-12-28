@@ -11,11 +11,10 @@ from pathlib import Path
 
 import numpy as np
 
-from hub import VERSION, fingerprint, pack, sign, unpack
+from hub import VERSION, fingerprint, pack, sign, smaller, unpack
 from worker import LAB, Players, Workers
 
 HOME = LAB.parent
-HALF = ("card_data", "enemy_data", "power_amounts", "relic_amounts", "option_data", "globals")
 WRONG = ("This PC and the main PC do not have the same version of the game or of this helper. "
          "Update the game in Steam and delete the folder lab\\game here, or download the newest helper.")
 SETTINGS = Path(os.environ.get("HELPER_SETTINGS", HOME / "helper-settings.json"))
@@ -192,8 +191,7 @@ class Basket:
             mine = [g for g in games if g[0] == version]
             batch = {k: np.concatenate([g[1][k] for g in mine]) for k in mine[0][1]}
             made = len(batch["actions"])
-            batch = {k: v.astype(np.float16) if k in HALF else v.astype(np.int16) if v.dtype == np.int32 and np.abs(v).max(initial=0) < 32768 else v for k, v in batch.items()}
-            arrays = {f"b.{k}": v for k, v in batch.items()} | dict(runs=np.concatenate([g[2] for g in mine]))
+            arrays = {f"b.{k}": v for k, v in smaller(batch).items()} | dict(runs=np.concatenate([g[2] for g in mine]))
             yield made, pack(dict(version=version, speed=made / max(0.1, seconds), notes=[n for g in mine for n in g[3]]), arrays)
 
 

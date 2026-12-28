@@ -1,6 +1,7 @@
 """Moves a training from one computer to another on the home network, in any direction.
   On the computer that has it (after stopping it):  python move.py give RUN
   On the computer that gets it:                     python move.py fetch RUN     (asks for the address and the key; show-join-info.cmd shows both)
+Single files from the lab folder are only copied:   python move.py lend FILE ...  and on the other computer  python move.py borrow
 Everything is signed with the same key the helpers use. The old computer keeps its copy, marked MOVED so that it is not continued twice by mistake."""
 import argparse
 import json
@@ -42,6 +43,43 @@ def give(run, settings):
     print("It was fetched. This computer will not continue it by mistake now.", flush=True)
 
 
+def lend(files, settings):
+    parts = {}
+    for name in files:
+        path = (LAB / name).resolve()
+        if not path.is_relative_to(LAB.resolve()) or path.suffix not in (".pt", ".npz"):
+            raise SystemExit(f"{name}: only models (.pt) and games (.npz) in the lab folder can be lent.")
+        parts[path.relative_to(LAB.resolve()).as_posix()] = np.frombuffer(path.read_bytes(), np.uint8)
+    hub = Hub(settings, LAB)
+    hub.parcel = pack(dict(files=True), parts)
+    print(f"{len(parts)} files are ready to be borrowed. Ctrl+C to cancel.", flush=True)
+    while not hub.fetched:
+        time.sleep(0.5)
+    time.sleep(1)
+    hub.stop()
+    print("They were borrowed.", flush=True)
+
+
+def borrow(settings, address):
+    chosen = json.loads(settings.read_text())
+    line = Line(dict(main_pc=[x.strip() for x in address.split(",")], port=chosen["port"], key=chosen["key"]))
+    data = line.ask("GET", "/run")
+    info, parts = unpack(data) if data else ({}, {})
+    if not info.get("files"):
+        raise SystemExit("That computer has no files to lend. Run move.py lend there first.")
+    for name, content in parts.items():
+        path = (LAB / name).resolve()
+        if not path.is_relative_to(LAB.resolve()) or path.suffix not in (".pt", ".npz"):
+            raise SystemExit(f"{name} does not belong into the lab folder.")
+        if path.exists():
+            print(f"{name} is here already and stays as it is")
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content.tobytes())
+        print(f"{name}: {len(content) / 1e6:.0f} MB")
+    line.ask("POST", "/fetched", b"x")
+
+
 def fetch(run, settings, address):
     chosen = json.loads(settings.read_text()) if settings.exists() else None
     address = address or input("Address of the computer that has the training: ").strip()
@@ -52,8 +90,8 @@ def fetch(run, settings, address):
     if data is None:
         raise SystemExit("That computer has nothing to give. Run move.py give there first.")
     info, parts = unpack(data)
-    if info["run"] != run:
-        raise SystemExit(f"That computer gives {info['run']}, not {run}.")
+    if info.get("run") != run:
+        raise SystemExit(f"That computer gives {info.get('run', 'only files')}, not {run}.")
     folder = LAB / "runs" / run
     if folder.exists():
         lock = alone(folder)  # refuses while the training runs here
@@ -75,9 +113,18 @@ def fetch(run, settings, address):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("what", choices=("give", "fetch"))
-    p.add_argument("run")
+    p.add_argument("what", choices=("give", "fetch", "lend", "borrow"))
+    p.add_argument("names", nargs="*", help="the run, or the files to lend")
     p.add_argument("--address")
     p.add_argument("--hub", type=Path, default=LAB / "hub.json")
     a = p.parse_args()
-    give(a.run, a.hub) if a.what == "give" else fetch(a.run, a.hub, a.address)
+    if a.what in ("give", "fetch") and len(a.names) != 1 or a.what == "lend" and not a.names or a.what == "borrow" and not a.address:
+        p.error("give and fetch need the name of one run, lend needs files, borrow needs --address")
+    if a.what == "give":
+        give(a.names[0], a.hub)
+    elif a.what == "fetch":
+        fetch(a.names[0], a.hub, a.address)
+    elif a.what == "lend":
+        lend(a.names, a.hub)
+    else:
+        borrow(a.hub, a.address)

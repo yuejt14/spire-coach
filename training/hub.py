@@ -18,6 +18,14 @@ KINDS = {"<f4", "<f2", "<i4", "<i2", "<i8", "|u1"}
 MOST = 1 << 28  # bytes in one message
 
 
+HALF = ("card_data", "enemy_data", "power_amounts", "relic_amounts", "option_data", "globals")
+
+
+def smaller(batch):
+    """The same games in about half the space."""
+    return {k: v.astype(np.float16) if k in HALF else v.astype(np.int16) if v.dtype == np.int32 and np.abs(v).max(initial=0) < 32768 else v for k, v in batch.items()}
+
+
 def new_key():
     """Easy to type: five groups of four, without letters that look alike."""
     return "-".join("".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(4)) for _ in range(5))
