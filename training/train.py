@@ -309,6 +309,20 @@ def main():
     before, start = seconds, step
     problems, notes = {}, []
     errors, first_error, harmless = {}, "", 0  # what the game logged, added up over the whole training (each report counts since the one before)
+    kept = 0
+
+    def keep_errors(kept, step, reports):
+        """Writes each game error a report brings, in full, to game_errors.txt next to the save: the printout keeps only the start of the first.
+        At most 200 a training, so that an error in every run cannot fill the disk."""
+        with_error = [(source, q) for source, q in reports if q.get("firstError")]
+        if not with_error or kept >= 200:
+            return kept
+        with open(folder / "game_errors.txt", "a", encoding="utf-8") as f:
+            for source, q in with_error[:200 - kept]:
+                f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')}, round {step}, from {source}, {q['gameErrors']} errors of these kinds: "
+                        f"{q.get('errorKinds', {})}\n{q['firstError'].rstrip()}\n")
+                kept += 1
+        return kept
 
     def over():
         if players and players.problem:
@@ -351,6 +365,7 @@ def main():
             t2 = time.time()
             runs = np.concatenate([q[1] for q in parts + helped])
             notes = [q[2] for q in parts] + [n for q in helped for n in q[2]]
+            kept = keep_errors(kept, step + 1, [("this computer", q[2]) for q in parts] + [("a helper", n) for q in helped for n in q[2]])
             for q in notes:
                 for k, v in q["problems"].items():
                     problems[k] = problems.get(k, 0) + v
