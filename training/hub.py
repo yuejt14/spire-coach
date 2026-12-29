@@ -177,10 +177,24 @@ class Hub:
         exam["given"][seed] = (count, now)
         return dict(version=version, ascension=exam["ascension"], seed=seed, count=count)
 
+    def same_rules(self, info):
+        """Whether games or a test were played with the rules of this training. Helpers before this check send no rules and are taken at their word."""
+        rules = info.get("rules")
+        with self.lock:
+            return rules is None or (self.order is not None and rules == self.order["rules"])
+
+    def refuse(self, helper):
+        """Games or a test played with another build or game version, for example the last games of a helper that was stopped for an update.
+        Answered with "refused" instead of an error, so that the helper drops them instead of sending them again."""
+        with self.lock:
+            helper["refused"] = helper.get("refused", 0) + 1
+        return 200, b"refused: these were played with other rules"
+
     def status(self):
         now = time.time()
         with self.lock:
-            return {n: dict(decisions=h["decisions"], speed=round(h["speed"]), quiet_for=round(now - h["seen"])) for n, h in self.helpers.items()}
+            return {n: dict(decisions=h["decisions"], speed=round(h["speed"]), quiet_for=round(now - h["seen"])) | ({"refused": h["refused"]} if h.get("refused") else {})
+                    for n, h in self.helpers.items()}
 
     def _answer(self, desk, body):
         name, when, path = desk.headers.get("X-Name", "")[:40], desk.headers.get("X-Time", "0"), desk.path
@@ -204,7 +218,7 @@ class Hub:
 
     def _work(self, name, path, body):
         with self.lock:
-            helper = self.helpers.setdefault(name, dict(decisions=0, speed=0.0, seen=0.0))
+            helper = self.helpers.setdefault(name, dict(decisions=0, speed=0.0, seen=0.0, refused=0))
             helper["seen"] = time.time()
             if name not in self.known:
                 self.known[name] = max(self.known.values(), default=-1) + 1
@@ -221,6 +235,8 @@ class Hub:
             return (200, pack(piece)) if piece else (204, b"")
         if path == "/test":
             info, arrays = unpack(body)
+            if not self.same_rules(info):
+                return self.refuse(helper)
             runs = arrays["runs"]
             if runs.ndim != 2 or runs.dtype != np.float32 or not np.isfinite(runs).all():
                 raise ValueError("this test is damaged")
@@ -235,6 +251,8 @@ class Hub:
             return 200, b"ok"
         if path == "/games":
             info, arrays = unpack(body)
+            if not self.same_rules(info):
+                return self.refuse(helper)
             batch = {k[2:]: v.astype(np.float32) if v.dtype == np.float16 else v.astype(np.int32) if v.dtype == np.int16 else v for k, v in arrays.items() if k.startswith("b.")}
             count = len(batch["actions"])
             if len(batch["counts"]) != 8 * count or not all(np.isfinite(v).all() for v in batch.values() if v.dtype == np.float32):

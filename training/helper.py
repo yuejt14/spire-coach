@@ -141,6 +141,7 @@ class Basket:
     def __init__(self, line, most):
         self.line, self.most = line, most
         self.lock, self.games, self.pieces, self.exam, self.tested = threading.Lock(), [], [], None, 0
+        self.rules = None  # the fingerprint of the model's rules, sent along so that the main PC can refuse games of another build
 
     def look(self, version):
         """One question for all game copies: is a test wanted? Most of the time there is none."""
@@ -168,7 +169,7 @@ class Basket:
         return piece
 
     def done(self, piece, runs):
-        parcel = pack(piece, dict(runs=runs))
+        parcel = pack(piece | dict(rules=self.rules), dict(runs=runs))
         patient(lambda: self.line.ask("POST", "/test", parcel), "Sending a test")
         with self.lock:
             self.tested += piece["count"]
@@ -192,7 +193,7 @@ class Basket:
             batch = {k: np.concatenate([g[1][k] for g in mine]) for k in mine[0][1]}
             made = len(batch["actions"])
             arrays = {f"b.{k}": v for k, v in smaller(batch).items()} | dict(runs=np.concatenate([g[2] for g in mine]))
-            yield made, pack(dict(version=version, speed=made / max(0.1, seconds), notes=[n for g in mine for n in g[3]]), arrays)
+            yield made, pack(dict(version=version, rules=self.rules, speed=made / max(0.1, seconds), notes=[n for g in mine for n in g[3]]), arrays)
 
 
 def main():
@@ -215,7 +216,10 @@ def main():
         nonlocal sent, last
         now = time.time()
         for made, parcel in basket.parcels(now - last):
-            patient(lambda: line.ask("POST", "/games", parcel), "Sending the games")
+            answer = patient(lambda: line.ask("POST", "/games", parcel), "Sending the games")
+            if answer and answer.startswith(b"refused"):
+                say(f"{made:,} decisions were not taken: {answer.decode(errors='replace')}")
+                continue
             sent += made
         last = now
 
@@ -226,6 +230,7 @@ def main():
                 order, arrays = unpack(news)
                 if order["rules"] != fingerprint(LAB, order["design"]) or order["hub"] != VERSION:
                     raise SystemExit(WRONG)
+                basket.rules = order["rules"]
                 if table is None or table.design != order["design"]:
                     if table:
                         players.stop()
