@@ -2,6 +2,8 @@
 import ctypes
 import json
 import os
+import platform
+import shutil
 import struct
 import subprocess
 import threading
@@ -12,7 +14,15 @@ import numpy as np
 
 LAB = Path(__file__).resolve().parent.parent / "lab"
 OWN = LAB.parent / "runtime" / "dotnet" / "dotnet.exe"  # helper folders bring their own
-DOTNET = str(OWN) if OWN.exists() else r"C:\Program Files\dotnet\dotnet.exe"
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    DOTNET = str(OWN) if OWN.exists() else r"C:\Program Files\dotnet\dotnet.exe"
+else:  # a Mac: .NET 9 from Homebrew (brew install dotnet@9), which the game copies need; a newer .NET alone does not run them
+    DOTNET = os.environ.get("SIM_DOTNET") or next((p for p in ("/opt/homebrew/opt/dotnet@9/bin/dotnet", "/usr/local/opt/dotnet@9/bin/dotnet") if Path(p).exists()), None) or shutil.which("dotnet") or "dotnet"
+# The Windows game's own files are marked for Intel and AMD processors. On an Apple chip the game copies load a copy in which
+# only that mark is changed (see move.py take-game); the fingerprint is still taken from the files as they came.
+ARM_GAME = LAB / "game-arm64"
+GAME = ARM_GAME if platform.machine().lower() in ("arm64", "aarch64") and ARM_GAME.exists() else LAB / "game"
 INTS = ["counts", "card_ids", "card_marks", "enemy_ids", "relic_ids", "power_owners", "power_ids", "pile_kinds", "pile_cards", "pile_marks",
         "option_kinds", "option_words", "option_relics", "option_enemies", "words", "link_options", "link_cards", "actions"]
 FLOATS = ["globals", "card_data", "enemy_data", "power_amounts", "relic_amounts", "option_data", "log_probs", "values", "advantages", "returns", "win_returns"]
@@ -32,8 +42,11 @@ _family = None
 
 
 def tie(process):
-    """Windows closes the game copies when this program ends, even if it was killed. Otherwise they would play on forever."""
+    """Windows closes the game copies when this program ends, even if it was killed. Otherwise they would play on forever.
+    Elsewhere a game copy ends by itself once this program is gone: its input closes, which it takes as the order to stop."""
     global _family
+    if not WINDOWS:
+        return
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateJobObjectW.restype = ctypes.c_void_p
     if _family is None:
@@ -49,15 +62,15 @@ def tie(process):
 
 class Worker:
     def __init__(self, number, name="", quiet=False, actor=None):
-        env = dict(os.environ, SIM_GAME_DIR=str(LAB / "game"), DOTNET_gcServer="0", DOTNET_TieredPGO="1")
+        env = dict(os.environ, SIM_GAME_DIR=str(GAME), DOTNET_gcServer="0", DOTNET_TieredPGO="1")
         self.log = open(LAB / "logs" / f"{name}worker{number}.log", "a")
         # Below normal priority keeps the computer usable while it trains.
         # With an actor, the model on the graphics card chooses instead of the one inside the game copy.
         command = [str(LAB / "SimHostRun/bin/Release/net9.0/SimHost.dll"), "worker"] if actor is None else [str(LAB / "SimHostGpu/bin/Release/net9.0/SimHost.dll"), "worker", actor.name, str(number)]
-        self.process = subprocess.Popen([DOTNET, *command], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=self.log, env=env, creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+        lower = dict(creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS) if WINDOWS else dict(preexec_fn=lambda: os.nice(5))
+        self.process = subprocess.Popen([DOTNET, *command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env=env, **lower)
         tie(self.process)
-        if quiet:
+        if quiet and WINDOWS:
             save_power(self.process)
         try:
             self.info = json.loads(self._block())

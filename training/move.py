@@ -16,12 +16,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import numpy as np
-import torch
 
 from helper import Line
 from hub import Hub, fingerprint, pack, sign, unpack
-from train import alone
 from worker import DOTNET, LAB
+
+# PyTorch and train.py are loaded only for moving a training, so that a helper's own Python (which has no PyTorch) can lend, borrow and send the game.
+BUILD = "SimHostRun/bin/Release/net9.0/SimHost.dll"  # the one program file that may be lent, so that all computers play with the same build
+
+
+def lendable(path):
+    return path.suffix in (".pt", ".npz") or path.relative_to(LAB.resolve()).as_posix() == BUILD
 
 GAME_PORT = 8792  # beside the hub's, so that a running training is not disturbed
 
@@ -29,6 +34,8 @@ FILES = ("latest.pt", "log.jsonl", "tests.jsonl")
 
 
 def give(run, settings):
+    import torch
+    from train import alone
     folder = LAB / "runs" / run
     lock = alone(folder)  # noqa: F841 - refuses while the training runs
     old = torch.load(folder / "latest.pt", map_location="cpu", weights_only=True)
@@ -55,8 +62,8 @@ def lend(files, settings):
     parts = {}
     for name in files:
         path = (LAB / name).resolve()
-        if not path.is_relative_to(LAB.resolve()) or path.suffix not in (".pt", ".npz"):
-            raise SystemExit(f"{name}: only models (.pt) and games (.npz) in the lab folder can be lent.")
+        if not path.is_relative_to(LAB.resolve()) or not lendable(path):
+            raise SystemExit(f"{name}: only models (.pt), games (.npz) and {BUILD} in the lab folder can be lent.")
         parts[path.relative_to(LAB.resolve()).as_posix()] = np.frombuffer(path.read_bytes(), np.uint8)
     hub = Hub(settings, LAB)
     hub.parcel = pack(dict(files=True), parts)
@@ -77,7 +84,7 @@ def borrow(settings, address):
         raise SystemExit("That computer has no files to lend. Run move.py lend there first.")
     for name, content in parts.items():
         path = (LAB / name).resolve()
-        if not path.is_relative_to(LAB.resolve()) or path.suffix not in (".pt", ".npz"):
+        if not path.is_relative_to(LAB.resolve()) or not lendable(path):
             raise SystemExit(f"{name} does not belong into the lab folder.")
         if path.exists():
             print(f"{name} is here already and stays as it is")
@@ -102,6 +109,7 @@ def fetch(run, settings, address):
         raise SystemExit(f"That computer gives {info.get('run', 'only files')}, not {run}.")
     folder = LAB / "runs" / run
     if folder.exists():
+        from train import alone
         lock = alone(folder)  # refuses while the training runs here
         lock.close()
         folder.rename(folder.with_name(f"{run}-before-{time.strftime('%Y%m%d-%H%M%S')}"))
