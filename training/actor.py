@@ -1,12 +1,20 @@
-"""Lets a model on the graphics card choose for many games at once. The memory layout must match src/SimHost/Remote.cs."""
+"""Lets a model on the graphics card choose for many games at once. The memory layout must match src/SimHost/Remote.cs.
+On Windows: named shared memory and named signals, with NVIDIA's card. Elsewhere (a Mac): the shared memory is a file,
+each side watches the slots' states (1 = a question waits, 0 = answered), and the model runs on the Mac's graphics chip."""
+import atexit
 import ctypes
 import mmap
 import os
+import select
 import threading
 import time
 
+import tempfile
+
 import numpy as np
 import torch
+
+from train import best_device
 
 HEAD, SLOTS_AT = 16, 4096
 ROOM = dict(cards=160, enemies=16, relics=80, powers=80, piles=320, options=320, words=32, links=640)
@@ -18,11 +26,31 @@ FIELDS = [  # name, what it counts, numbers per entry, whole numbers?
     ("card_data", "cards", "cardSize", 0), ("enemy_data", "enemies", "enemySize", 0), ("power_amounts", "powers", 1, 0), ("relic_amounts", "relics", 1, 0), ("option_data", "options", "optionSize", 0),
 ]
 MASKS = dict(card_mask="cards", enemy_mask="enemies", relic_mask="relics", power_mask="powers", pile_mask="piles", option_mask="options", word_mask="words", link_mask="links")
-kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-kernel.CreateSemaphoreW.restype = kernel.CreateEventW.restype = ctypes.c_void_p
-kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-kernel.SetEvent.argtypes = [ctypes.c_void_p]
-kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+WINDOWS = os.name == "nt"
+DEVICE = best_device()
+if WINDOWS:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateSemaphoreW.restype = kernel.CreateEventW.restype = ctypes.c_void_p
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.SetEvent.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+else:
+    # Between processes on different cores, plain writes may become visible in another order. This keeps them in order.
+    # Only made for the Mac. (Intel processors keep the order anyway; Linux on ARM would need a barrier of its own.)
+    barrier = ctypes.CDLL("/usr/lib/libSystem.B.dylib").OSMemoryBarrier if os.uname().sysname == "Darwin" else (lambda: None)
+
+
+def leftovers(folder):
+    """Removes the memory files and pipes of trainers that ended without cleaning up (killed, or os._exit)."""
+    for name in os.listdir(folder):
+        if not name.startswith("sim-") or ".mem" not in name:
+            continue
+        try:
+            os.kill(int(name.split("-")[1]), 0)  # that trainer still runs: leave its files alone
+        except ProcessLookupError:
+            os.unlink(os.path.join(folder, name))
+        except (ValueError, PermissionError, OSError):
+            pass
 
 
 class Actor:
@@ -34,13 +62,35 @@ class Actor:
             self.fields.append((name, group, size, whole, at))
             at += size * (ROOM[group] if group else 1)
         self.answer, numbers = at, at + ROOM["options"] + 2
-        self.memory = mmap.mmap(-1, SLOTS_AT + slots * numbers * 4, tagname=self.name)
+        size = SLOTS_AT + slots * numbers * 4
+        if WINDOWS:
+            self.memory = mmap.mmap(-1, size, tagname=self.name)
+        else:  # a file the game copies open by its path, which they are given as the name
+            leftovers(tempfile.gettempdir())
+            self.name = os.path.join(tempfile.gettempdir(), self.name + ".mem")
+            with open(self.name, "wb") as f:
+                f.truncate(size)
+            with open(self.name, "r+b") as f:
+                self.memory = mmap.mmap(f.fileno(), size)
+            # Signals as pipes, held open at both ends here, so that the game copies can open them without waiting.
+            self.pipes = [f"{self.name}.ready", *(f"{self.name}.go{i}" for i in range(slots))]
+            for path in self.pipes:
+                if os.path.exists(path):
+                    os.unlink(path)
+                os.mkfifo(path)
+            self.ready_fd = os.open(self.pipes[0], os.O_RDWR)
+            self.go_fds = [os.open(path, os.O_RDWR) for path in self.pipes[1:]]
+            self.waiting = select.poll()  # poll, not select: it has no limit on the file numbers
+            self.waiting.register(self.ready_fd, select.POLLIN)
+            atexit.register(self._remove_files)  # also when the trainer ends without stop()
         self.state = np.frombuffer(self.memory, np.int32, slots)
         self.ints = np.frombuffer(self.memory, np.int32, slots * numbers, SLOTS_AT).reshape(slots, numbers)
         self.floats = self.ints.view(np.float32)
-        self.ready = kernel.CreateSemaphoreW(None, 0, 1 << 20, f"{self.name}-ready")
-        self.go = [kernel.CreateEventW(None, False, False, f"{self.name}-go{i}") for i in range(slots)]
+        if WINDOWS:
+            self.ready = kernel.CreateSemaphoreW(None, 0, 1 << 20, f"{self.name}-ready")
+            self.go = [kernel.CreateEventW(None, False, False, f"{self.name}-go{i}") for i in range(slots)]
         self.net, self.stopping, self.problem = None, False, None
+        self.half = True  # bfloat16 on the graphics card, as in training; off for exact checks
         self.batches = self.answered = 0
         self.busy = 0.0
         self.thread = threading.Thread(target=self._serve, daemon=True)
@@ -48,15 +98,26 @@ class Actor:
 
     def _serve(self):
         try:
+            if not WINDOWS and os.uname().sysname == "Darwin":
+                # The game copies run at a lower priority; this thread should stay on the performance cores.
+                ctypes.CDLL("/usr/lib/libSystem.B.dylib").pthread_set_qos_class_self_np(0x21, 0)  # QOS_CLASS_USER_INTERACTIVE
             while not self.stopping:
-                if kernel.WaitForSingleObject(self.ready, 50) == 0:
+                if WINDOWS:
+                    if kernel.WaitForSingleObject(self.ready, 50) != 0:
+                        continue
                     who = np.flatnonzero(self.state.copy())  # a copy, because games keep raising their hands meanwhile
-                    if len(who):
-                        began = time.perf_counter()
-                        self._answer(who)
-                        self.busy += time.perf_counter() - began
-                        self.batches += 1
-                        self.answered += len(who)
+                else:
+                    if not self.waiting.poll(50):
+                        continue
+                    os.read(self.ready_fd, 65536)  # every waiting byte: the states say who asks
+                    who = np.flatnonzero(self.state.copy())
+                    barrier()  # the questions were written before their states: read them only after reading the states
+                if len(who):
+                    began = time.perf_counter()
+                    self._answer(who)
+                    self.busy += time.perf_counter() - began
+                    self.batches += 1
+                    self.answered += len(who)
         except Exception as e:  # noqa: BLE001 - the trainer reports it
             self.problem = e
             print(f"the graphics card player stopped: {e!r}", flush=True)
@@ -66,10 +127,10 @@ class Actor:
         """Rows of slots as one padded batch on the graphics card, sent over in one piece."""
         counts = self.ints[rows, :8]
         widths = {g: max(1, int(w)) for g, w in zip(WHICH, counts.max(0))}
-        flat = torch.from_numpy(np.concatenate([self.ints[rows, at:at + size * (widths[group] if group else 1)] for _, group, size, _, at in self.fields] + [counts], 1)).cuda(non_blocking=True)
+        flat = torch.from_numpy(np.concatenate([self.ints[rows, at:at + size * (widths[group] if group else 1)] for _, group, size, _, at in self.fields] + [counts], 1)).to(DEVICE, non_blocking=True)
         n, out, at = len(rows), {}, 0
         counts = flat[:, -8:]
-        masks = {g: torch.arange(widths[g], device="cuda") < counts[:, i:i + 1] for i, g in enumerate(WHICH)}
+        masks = {g: torch.arange(widths[g], device=DEVICE) < counts[:, i:i + 1] for i, g in enumerate(WHICH)}
         for name, group, size, whole, _ in self.fields:
             wide = size * (widths[group] if group else 1)
             x = flat[:, at:at + wide]
@@ -82,21 +143,70 @@ class Actor:
             out[name] = masks[group].float()
         return out
 
+    def batch_numpy(self, rows):
+        """The same batch as batch(), as numpy arrays, for a model outside PyTorch (training/mac/brain_mlx.py)."""
+        counts = self.ints[rows, :8]
+        widths = {g: max(1, int(w)) for g, w in zip(WHICH, counts.max(0))}
+        masks = {g: np.arange(widths[g]) < counts[:, i:i + 1] for i, g in enumerate(WHICH)}
+        n, out = len(rows), {}
+        for name, group, size, whole, at in self.fields:
+            x = self.ints[rows, at:at + size * (widths[group] if group else 1)]
+            x = x.copy() if whole else x.view(np.float32).copy()
+            if group:
+                x = x.reshape(n, widths[group], size) * masks[group][..., None] if size > 1 else x * masks[group]
+            out[name] = x
+        for name, group in MASKS.items():
+            out[name] = masks[group].astype(np.float32)
+        return out
+
     def _answer(self, who):
         net = self.net
+        if hasattr(net, "answer"):  # a model outside PyTorch: padded to a size it has compiled code for
+            rows = np.concatenate([who, np.full(net.padded(len(who)) - len(who), who[0])])
+            scores, value, win = net.answer(self.batch_numpy(rows))
+            k = len(who)
+            self.floats[who, self.answer:self.answer + scores.shape[1]] = scores[:k]
+            self.floats[who, self.answer + ROOM["options"]] = value[:k]
+            self.floats[who, self.answer + ROOM["options"] + 1] = win[:k]
+            self._release(who)
+            return
         with torch.no_grad():
             b = self.batch(who)
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast(DEVICE, torch.bfloat16, enabled=self.half):
                 scores, value, win = net(b)
             out = torch.cat([scores, net.value_of(value).unsqueeze(1), win.sigmoid().unsqueeze(1)], 1).cpu().numpy()
         self.floats[who, self.answer:self.answer + scores.shape[1]] = out[:, :-2]
         self.floats[who, self.answer + ROOM["options"]:self.answer + ROOM["options"] + 2] = out[:, -2:]
-        self.state[who] = 0
-        for i in who:
-            kernel.SetEvent(self.go[i])
+        self._release(who)
+
+    def _release(self, who):
+        """The games wait for their answers: let them go on."""
+        if WINDOWS:
+            self.state[who] = 0
+            for i in who:
+                kernel.SetEvent(self.go[i])
+        else:
+            barrier()  # the answers first, then the states, then the bytes that wake the games
+            self.state[who] = 0
+            barrier()
+            for i in who:
+                os.write(self.go_fds[i], b"\x01")
 
     def stop(self):
         self.stopping = True
         self.thread.join(5)
-        for h in [self.ready, *self.go]:
-            kernel.CloseHandle(h)
+        if self.thread.is_alive():  # still answering: closing its signals now could end the whole trainer
+            print("the graphics card player did not stop in time; its signals stay open", flush=True)
+            return
+        if WINDOWS:
+            for h in [self.ready, *self.go]:
+                kernel.CloseHandle(h)
+        else:
+            for fd in [self.ready_fd, *self.go_fds]:
+                os.close(fd)
+            self._remove_files()
+
+    def _remove_files(self):
+        for path in [self.name, *self.pipes]:
+            if os.path.exists(path):
+                os.unlink(path)

@@ -16,6 +16,9 @@ public interface IScorer
 /// <summary>
 /// Asks the trainer to score a decision. Many games ask at once and the graphics card answers them together.
 /// The question goes through memory both programs share: one slot per game. The layout must match training/actor.py.
+/// On Windows the memory has a name and the two sides wake each other with named signals. Elsewhere (a Mac) the memory
+/// is a file, and the signals are pipes: a byte into NAME.ready says a question waits, a byte from NAME.goN that its answer is there.
+/// A pipe wakes the waiting side at once, without polling (on a Mac, a sleep of 1 ms often lasts much longer).
 /// </summary>
 public sealed unsafe class Remote : IScorer
 {
@@ -25,8 +28,10 @@ public sealed unsafe class Remote : IScorer
 
     private readonly MemoryMappedFile _file;
     private readonly MemoryMappedViewAccessor _view;
-    private readonly Semaphore _ready;
-    private readonly EventWaitHandle _go;
+    private readonly Semaphore? _ready;
+    private readonly EventWaitHandle? _go;
+    private readonly FileStream? _readyPipe, _goPipe;
+    private readonly byte[] _byte = new byte[1];
     private readonly int* _state;
     private readonly int* _slot;
     private int _at;
@@ -37,10 +42,20 @@ public sealed unsafe class Remote : IScorer
 
     public Remote(string name, int slot)
     {
-        _file = MemoryMappedFile.OpenExisting(name);
+        if (OperatingSystem.IsWindows())
+        {
+            _file = MemoryMappedFile.OpenExisting(name);
+            _ready = Semaphore.OpenExisting(name + "-ready");
+            _go = EventWaitHandle.OpenExisting($"{name}-go{slot}");
+        }
+        else
+        {
+            _file = MemoryMappedFile.CreateFromFile(name, FileMode.Open, null, 0, MemoryMappedFileAccess.ReadWrite);
+            // The trainer holds both ends of every pipe open, so opening them here never blocks.
+            _readyPipe = new FileStream(name + ".ready", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 1);
+            _goPipe = new FileStream($"{name}.go{slot}", FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1);
+        }
         _view = _file.CreateViewAccessor();
-        _ready = Semaphore.OpenExisting(name + "-ready");
-        _go = EventWaitHandle.OpenExisting($"{name}-go{slot}");
         byte* start = null;
         _view.SafeMemoryMappedViewHandle.AcquirePointer(ref start);
         _state = (int*)start + slot;
@@ -58,12 +73,40 @@ public sealed unsafe class Remote : IScorer
         Put(o.OptionKinds, Options); Put(o.OptionWords, Options); Put(o.OptionRelics, Options); Put(o.OptionEnemies, Options); Put(o.Words, Words); Put(o.LinkOptions, Links); Put(o.LinkCards, Links);
         o.Globals.CopyTo(new Span<float>(_slot + _at, Observation.GlobalSize)); _at += Observation.GlobalSize;
         Put(o.CardData, Cards * Observation.CardSize); Put(o.EnemyData, Enemies * Observation.EnemySize); Put(o.PowerAmounts, Powers); Put(o.RelicAmounts, Relics); Put(o.OptionData, Options * Observation.OptionSize);
-        Volatile.Write(ref *_state, 1);
-        _ready.Release();
-        if (!_go.WaitOne(120_000)) throw new TimeoutException("The trainer did not answer.");
+        Volatile.Write(ref *_state, 1); // after the question, as all writes before it
+        if (_ready != null)
+        {
+            _ready.Release();
+            if (!_go!.WaitOne(120_000)) throw new TimeoutException("The trainer did not answer.");
+        }
+        else Await();
         var answer = new Span<float>(_slot + _at, Options + 2);
         answer[..options].CopyTo(Scores);
         Value = answer[Options]; WinChance = answer[Options + 1];
+    }
+
+    /// <summary>Says a question waits, and sleeps until the trainer sends the byte that says the answer is written.
+    /// A byte may be left over from a game copy that ran in this slot before and was ended while it waited: so a byte is
+    /// only a hint, and the state decides. Without the trainer this copy has nothing more to do, so it ends.</summary>
+    private void Await()
+    {
+        try
+        {
+            _readyPipe!.Write(_byte, 0, 1);
+            _readyPipe.Flush();
+            do
+            {
+                if (_goPipe!.Read(_byte, 0, 1) != 1) TrainerGone("its pipe closed");
+            } while (Volatile.Read(ref *_state) != 0);
+        }
+        catch (IOException e) { TrainerGone(e.Message); }
+    }
+
+    private static void TrainerGone(string why)
+    {
+        // Not an exception: a run that breaks is followed by the next one, and this copy would spin on without end.
+        Console.Error.WriteLine($"The trainer that answered for this game copy is gone ({why}); ending.");
+        Environment.Exit(3);
     }
 
     private void Put<T>(List<T> list, int room) where T : unmanaged
