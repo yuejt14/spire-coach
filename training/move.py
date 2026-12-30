@@ -22,11 +22,14 @@ from hub import Hub, fingerprint, pack, sign, unpack
 from worker import DOTNET, LAB
 
 # PyTorch and train.py are loaded only for moving a training, so that a helper's own Python (which has no PyTorch) can lend, borrow and send the game.
-BUILD = "SimHostRun/bin/Release/net9.0/SimHost.dll"  # the one program file that may be lent, so that all computers play with the same build
+# The game without graphics as it was built on one computer, so that all computers play with the very same build: the program
+# file and the two small settings files beside it, for the games that think themselves (SimHostRun) and for those the graphics
+# card answers (SimHostGpu). Nothing else that could run as a program may be lent.
+BUILDS = tuple(f"{build}/bin/Release/net9.0/SimHost.{end}" for build in ("SimHostRun", "SimHostGpu") for end in ("dll", "deps.json", "runtimeconfig.json"))
 
 
 def lendable(path):
-    return path.suffix in (".pt", ".npz") or path.relative_to(LAB.resolve()).as_posix() == BUILD
+    return path.suffix in (".pt", ".npz") or path.relative_to(LAB.resolve()).as_posix() in BUILDS
 
 GAME_PORT = 8792  # beside the hub's, so that a running training is not disturbed
 
@@ -63,7 +66,7 @@ def lend(files, settings):
     for name in files:
         path = (LAB / name).resolve()
         if not path.is_relative_to(LAB.resolve()) or not lendable(path):
-            raise SystemExit(f"{name}: only models (.pt), games (.npz) and {BUILD} in the lab folder can be lent.")
+            raise SystemExit(f"{name}: only models (.pt), games (.npz) and the build of the game without graphics ({', '.join(BUILDS)}) in the lab folder can be lent.")
         parts[path.relative_to(LAB.resolve()).as_posix()] = np.frombuffer(path.read_bytes(), np.uint8)
     hub = Hub(settings, LAB)
     hub.parcel = pack(dict(files=True), parts)

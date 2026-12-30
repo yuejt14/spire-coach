@@ -74,6 +74,7 @@ class Hub:
         self.lock = threading.Lock()
         self.order, self.model, self.games, self.helpers = None, b"", [], {}
         self.exam, self.parcel, self.fetched = None, None, False
+        self.keep = 1 << 21  # decisions kept waiting at most; a training that takes fewer a round may lower it
         self.numbers = lab / "helpers.json"  # each PC keeps its number, so no two ever play the same runs
         self.known = json.loads(self.numbers.read_text()) if self.numbers.exists() else {}
         hub = self
@@ -108,18 +109,19 @@ class Hub:
             self.order = dict(version=version, design=design, level=level, lam=lam, rules=rules or fingerprint(self.lab, design), hub=VERSION)
             self.model = pack(self.order, dict(weights=weights))
 
-    def take(self, oldest):
-        """All games that came in, without those played by a model that is too old."""
+    def take(self, oldest, newest=None):
+        """All games that came in, without those played by a model that is too old. newest: also without those of a later
+        version than this training has reached (played for a training that was ended and went on from an older save, or for another one)."""
         with self.lock:
             games, self.games = self.games, []
-        return [g[1:] for g in games if g[0] >= oldest]
+        return [g[1:] for g in games if g[0] >= oldest and (newest is None or g[0] <= newest)]
 
     def put(self, version, batch, runs, notes, own=False):
         """Games to learn from. own: played on this computer."""
         with self.lock:
             self.games.append((version, batch, runs, notes, own))
             waiting = sum(len(g[1]["actions"]) for g in self.games)
-            while waiting > 1 << 21:  # should the training pause, only the newest are worth keeping
+            while waiting > self.keep:  # should the training pause, only the newest are worth keeping
                 waiting -= len(self.games.pop(0)[1]["actions"])
 
     def wait(self, oldest, least, over):

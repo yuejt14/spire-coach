@@ -4,6 +4,9 @@ designs.py train on a Mac, whose learning in PyTorch manages about 450 decisions
 
     python training/mac/selfplay.py --start lab/runs/follow-cards/latest.pt --teacher lab/runs/regent-recorded/lessons/teacher.pt
 
+    python training/mac/selfplay.py --teacher FILE --helpers   other PCs with a graphics card play along (helper.py): their games
+                                                               come first, this Mac plays only what is missing for a round, and
+                                                               so learns for most of its time
     python training/mac/selfplay.py --teacher FILE --check     one learning step compared with PyTorch's, on recorded games
 
 Runs until a file STOP in lab/runs/selfplay-cards; saves every 10 minutes (as PyTorch, the format of designs.py) and goes on
@@ -29,6 +32,7 @@ import cards_mlx as cm  # noqa: E402
 from actor import Actor  # noqa: E402
 from brain_mlx import MlxBrain  # noqa: E402
 from follow import Follower, Lessons, from_save, shell, teacher, to_save  # noqa: E402
+from hub import Hub, fingerprint  # noqa: E402
 from train import Data, score, show  # noqa: E402
 from worker import LAB, Workers  # noqa: E402
 
@@ -181,6 +185,8 @@ def main():
     p.add_argument("--minutes", type=float, default=0, help="0: until STOP")
     p.add_argument("--cache-gb", type=float, default=8, help="the most memory of the graphics chip that MLX keeps to use again (cards_mlx.cap_cache)")
     p.add_argument("--gather-ms", type=float, default=0, help="wait at most this long for the games answered last to ask again, so more are answered together; 0: off")
+    p.add_argument("--helpers", action="store_true", help="let other PCs play along (helper.py); any number, coming and going as they like")
+    p.add_argument("--hub", type=Path, help="another settings file than lab/hub.json, to try something beside a running training")
     p.add_argument("--check", action="store_true", help="compare one learning step with PyTorch's on recorded games, then end")
     p.add_argument("--lessons", type=Path, default=LAB / "runs" / "regent-recorded" / "lessons", help="for --check: a folder with games_*.npz")
     args = p.parse_args()
@@ -213,6 +219,28 @@ def main():
     workers = Workers(args.workers, f"selfplay{args.tag}-", True, actor)
     log = open(folder / "log.jsonl", "a")
     problems, began = {}, time.time()
+    hub = Hub(args.hub or LAB / "hub.json", LAB, info) if args.helpers else None
+    rules = fingerprint(LAB, "cards") if hub else None
+    if hub:
+        hub.keep = 4 * args.decisions  # a round takes --decisions; more only fills memory while a test runs
+    names = [name for name, _ in net.named_parameters()]
+
+    def offer():
+        """The model for the helpers, as one row of numbers in the order of PyTorch's weights (helper.py's Table.load).
+        Its version is the number of rounds learned so far."""
+        if hub:
+            hub.offer(rounds, "cards", np.concatenate([np.array(learner.w[name], dtype=np.float32).ravel() for name in names]), 10, args.lam, rules)
+
+    def helped():
+        """The helpers' games for this round: the newest, as many as a round takes. More than this Mac can learn from are left out.
+        The newest model was offered a moment ago, so nearly all were played with the one before it. Those of the model before
+        that are taken as well: what a helper was still playing and collecting when the model changed arrives only now, and is
+        about two deliveries a helper each round. Every decision carries the chances it was chosen with, so learning from it stays sound."""
+        games = hub.take(rounds - 2, rounds) if hub else []
+        count = sum(len(g[0]["actions"]) for g in games)
+        while games and count - len(games[0][0]["actions"]) >= args.decisions:
+            count -= len(games.pop(0)[0]["actions"])
+        return games, count
     best = json.loads((folder / "best.json").read_text()) if (folder / "best.json").exists() else dict(win=-1.0)
 
     def save():
@@ -241,18 +269,21 @@ def main():
             print(f"  new best: {line['win']:.1%}, kept in best.pt", flush=True)
 
     try:
+        offer()  # the helpers play from the start, also during the test
         if rounds == 0 or args.test_first:
             test("start" if rounds == 0 else f"go on at {decisions / 1e6:,.1f} M, lr {args.lr:g}")
         last_save = last_test = time.time()
-        share = args.decisions // args.workers
         rng = np.random.default_rng()
         while not stop.exists() and not (0 < args.minutes * 60 <= spent):
             t0, asked, batches = time.time(), actor.answered, actor.batches
-            parts = workers.each(lambda i, w: w.collect(share, 1 + i * 25_000_000 % 800_000_000 + workers.restarts * 997 + i // 32 * 5_000_000, 10, args.lam))
+            others, had = helped()
+            # What the helpers did not deliver is played here. A small rest is not worth a start of all game copies.
+            share = (args.decisions - had) // args.workers if args.decisions - had >= args.decisions // 8 else 0
+            parts = workers.each(lambda i, w: w.collect(share, 1 + i * 25_000_000 % 800_000_000 + workers.restarts * 997 + i // 32 * 5_000_000, 10, args.lam)) if share else []
             t1 = time.time()
             if actor.problem:
                 raise actor.problem
-            data = Data([q[0] for q in parts], info, "cpu")
+            data = Data([q[0] for q in parts] + [g[0] for g in others], info, "cpu")
             guided = args.guide * max(0.0, 1 - spent / 60 / max(1e-6, args.guide_minutes))
             r = Round(data, info, guide if guided > 0 else None, args.budget, args, guided)  # not guided: the teacher is not asked
             loss, noted = 0.0, np.zeros(6)
@@ -269,18 +300,22 @@ def main():
             brain.load(learner.w)  # the games go on with the model just learned
             t2 = time.time()
             rounds, decisions, spent = rounds + 1, decisions + data.n, spent + t2 - t0
-            runs = np.concatenate([q[1] for q in parts])
-            for q in parts:
-                for k, v in q[2]["problems"].items():
+            offer()
+            runs = np.concatenate([q[1] for q in parts] + [g[1] for g in others])
+            for note in [q[2] for q in parts] + [n for g in others for n in g[2]]:
+                for k, v in note["problems"].items():
                     problems[k] = problems.get(k, 0) + v
             line = dict(round=rounds, minutes=round(spent / 60, 2), decisions=decisions, play=round(t1 - t0, 1), learn=round(t2 - t1, 1), guided=round(guided, 3),
                         loss=round(float(loss), 4), batch=round((actor.answered - asked) / max(1, actor.batches - batches), 1), broken=sum(problems.values()),
                         memory_gb=round((mx.get_active_memory() + mx.get_cache_memory()) / 2 ** 30, 1), **noted, **(score(runs) if len(runs) else {}))
+            if hub:
+                line |= dict(helped=had, helpers=hub.status())
             log.write(json.dumps(line) + "\n")
             log.flush()
             print(f"round {rounds}: {decisions:,} decisions, {data.n / (t2 - t0):,.0f}/s (play {line['play']}s, {line['batch']} at once; learn {line['learn']}s), "
                   f"won {line.get('win', 0):.1%}, floor {line.get('floor', 0):.1f}, guided {guided:.2f}, "
-                  f"kl {noted['fight_kl']:.3f}/{noted['run_kl']:.3f}, entropy {noted['fight_entropy']:.2f}/{noted['run_entropy']:.2f}", flush=True)
+                  f"kl {noted['fight_kl']:.3f}/{noted['run_kl']:.3f}, entropy {noted['fight_entropy']:.2f}/{noted['run_entropy']:.2f}"
+                  + (f", from helpers {had:,}" if hub else ""), flush=True)
             if time.time() - last_save > 600:
                 save()
                 last_save = time.time()

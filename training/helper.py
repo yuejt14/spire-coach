@@ -105,16 +105,28 @@ class Table:
     """The game copies on this PC, set up for the design that is being trained."""
 
     def __init__(self, design, info, settings):
-        self.design, self.actor, self.net = design, None, None
+        self.design, self.actor, self.net, self.brain = design, None, None, None
         games = settings.get("games") or max(1, (os.cpu_count() or 4) // 2)
         if design != "inside":  # these are played on the graphics card, many games at once
             import torch
             from actor import Actor
             from nets import DESIGNS
-            self.net = DESIGNS[design](info).cuda().eval()
+            self.net, self.torch = DESIGNS[design](info).eval(), torch
             games = settings.get("games_with_graphics_card") or 2 * games
             self.actor = Actor(games, info)
-            self.actor.net, self.torch = self.net, torch
+            if torch.cuda.is_available():
+                self.net = self.net.cuda()
+                self.actor.net = self.net
+            else:  # a Mac: its graphics chip answers in MLX, from the weights kept in the PyTorch model here
+                import sys
+                sys.path.insert(0, str(Path(__file__).resolve().parent / "mac"))
+                try:
+                    import brain_mlx
+                except ImportError:
+                    raise SystemExit("This training's model needs a graphics card to play: NVIDIA's (PyTorch with CUDA), or a Mac's with MLX and the folder training/mac.") from None
+                if design != "cards":
+                    raise SystemExit(f"On a Mac only the card-by-card design is played with the graphics chip, not '{design}'.")
+                self.brain = self.actor.net = brain_mlx.MlxBrain(self.net, info)
         self.workers = Workers(games, "helper-", settings.get("quiet", True), self.actor)
         say(f"{games} games are open")
 
@@ -123,11 +135,13 @@ class Table:
             self.workers.each(lambda i, w: w.load(weights))
             return
         torch, at = self.torch, 0
-        flat = torch.from_numpy(weights.copy()).cuda()
+        flat = torch.from_numpy(weights.copy()).to(next(self.net.parameters()).device)
         with torch.no_grad():
             for p in self.net.parameters():
                 p.copy_(flat[at:at + p.numel()].view_as(p))
                 at += p.numel()
+        if self.brain:
+            self.brain.load(self.brain.from_torch(self.net))
 
     def close(self):
         self.workers.stop()

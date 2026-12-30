@@ -32,6 +32,8 @@ class MlxBrain:
         mx.eval(self.w, self.model.steps)  # everything made here is worked out here, not later in the answering thread
         self.stream = None  # made in the thread that answers: MLX keeps its work queues per thread
 
+    from_torch = staticmethod(from_torch)  # for a caller that holds its weights in a PyTorch model (helper.py)
+
     def load(self, weights):
         """New weights for the next answers. The compiled code stays (it takes the weights as an input), so no warming up again.
         One reference is swapped, so an answer in progress finishes with the old weights."""

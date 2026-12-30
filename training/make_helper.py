@@ -58,7 +58,7 @@ def main():
         shutil.copytree(source, a.to / target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", *leave_out))
 
     (a.to / "training").mkdir()
-    for name in ("hub", "helper", "worker", "actor", "nets", "get_game"):
+    for name in ("hub", "helper", "worker", "actor", "nets", "get_game") + (("train", "model") if a.graphics else ()):  # actor.py needs the last two
         shutil.copy2(ROOT / "training" / f"{name}.py", a.to / "training")
     for build in ("SimHostRun", "SimHostGpu") if a.graphics else ("SimHostRun",):
         bring(LAB / build / "bin/Release/net9.0", f"lab/{build}/bin/Release/net9.0", "*.pdb")
