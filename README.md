@@ -8,7 +8,7 @@ This is a hobby project, not connected to Mega Crit. It contains none of the gam
 - `training/train.py`: the model plays whole runs, learns from them, and moves up through the Ascension levels.
 - `training/hub.py`, `training/helper.py`: any number of other PCs at home can play along.
 - `training/designs.py`, `training/nets.py`: compares larger model designs.
-- `src/SpireCoach`: the mod itself, so far only an empty panel.
+- `src/SpireCoach`: the mod itself. A panel shows what the trained model would do at every choice: in fights, card rewards, the map, shops, events, rest sites and chests. It only advises; it never plays. `training/export_model.py` writes the model for it (`model.bin`, `model.json`), which goes next to the mod.
 
 ## Main PC
 Needs Windows, an NVIDIA graphics card, the .NET 9 SDK, and Python 3.13 with numpy and PyTorch in `lab\venv`.

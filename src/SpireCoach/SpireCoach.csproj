@@ -3,17 +3,35 @@
     <!-- Must match the runtime shipped with the game (see sts2.runtimeconfig.json). -->
     <TargetFramework>net9.0</TargetFramework>
     <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>SpireCoach</AssemblyName>
     <RootNamespace>SpireCoach</RootNamespace>
     <GenerateDependencyFile>false</GenerateDependencyFile>
+    <!-- Nothing about the PC it was built on. -->
+    <DebugType>none</DebugType>
+    <PathMap>$(MSBuildProjectDirectory)=/SpireCoach</PathMap>
     <GameDir Condition="'$(GameDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Slay the Spire 2</GameDir>
-    <GameData>$(GameDir)\data_sts2_windows_x86_64</GameData>
+    <!-- The game's own DLLs: inside the Steam folder, or a copy such as lab/game (-p:GameData=...). -->
+    <GameData Condition="'$(GameData)' == ''">$(GameDir)\data_sts2_windows_x86_64</GameData>
   </PropertyGroup>
 
   <!-- Private=false: the game already has these loaded, so never ship copies. -->
   <ItemGroup>
     <Reference Include="sts2" HintPath="$(GameData)\sts2.dll" Private="false" />
     <Reference Include="GodotSharp" HintPath="$(GameData)\GodotSharp.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(GameData)\0Harmony.dll" Private="false" />
+  </ItemGroup>
+
+  <!-- The model and what it sees, exactly as in training. -->
+  <ItemGroup>
+    <Compile Include="..\SimHost\Net.cs" Link="Shared\Net.cs" />
+    <Compile Include="..\SimHost\Observation.cs" Link="Shared\Observation.cs" />
+    <Compile Include="..\SimHost\Decision.cs" Link="Shared\Decision.cs" />
+    <Compile Include="..\SimHost\MapView.cs" Link="Shared\MapView.cs" />
+    <Compile Include="..\SimHost\Choices.cs" Link="Shared\Choices.cs" />
+    <Compile Include="..\SimHost\Remote.cs" Link="Shared\Remote.cs" />
   </ItemGroup>
 
   <!-- dotnet build -p:Deploy=true copies the mod into the game. -->
