@@ -12,7 +12,12 @@ designs.py train on a Mac, whose learning in PyTorch manages about 450 decisions
 Runs until a file STOP in lab/runs/selfplay-cards; saves every 10 minutes (as PyTorch, the format of designs.py) and goes on
 from the save; tests at Ascension 10 every hour with the averaged model, on the same 480 runs as train.py, and keeps the
 best-scoring save as best.pt (its "steady" model is the one tested; best.json says how well it did).
-For the first --guide-minutes it is also pulled towards the teacher's choices, less and less (as designs.py train)."""
+For the first --guide-minutes it is also pulled towards the teacher's choices, less and less (as designs.py train).
+
+    python training/mac/selfplay.py --teacher FILE --guide-with start --guide 0.1 --guide-least 0.1
+                                                               pulled, lastingly, towards the choices of the model it started
+                                                               from: its own games tell it little per round, and without
+                                                               a hold each round's learning mostly shakes what it can do"""
 import argparse
 import copy
 import json
@@ -33,6 +38,7 @@ from actor import Actor  # noqa: E402
 from brain_mlx import MlxBrain  # noqa: E402
 from follow import Follower, Lessons, from_save, shell, teacher, to_save  # noqa: E402
 from hub import Hub, fingerprint  # noqa: E402
+from regroup import COUNT_STEP, LENGTH_STEP, up  # noqa: E402
 from train import Data, score, show  # noqa: E402
 from worker import LAB, Workers  # noqa: E402
 
@@ -55,7 +61,8 @@ NOTES = ("fight_kl", "run_kl", "fight_entropy", "run_entropy")  # as designs.lea
 
 
 def losses(model, w, b, slots):
-    """designs.py learn for one piece, summed: the clipped policy step, value and win, open choices, and while guided the teacher.
+    """designs.py learn for one piece, summed: the clipped policy step, value and win, open choices, and while guided the teacher
+    (or, with --guide-with start, the model the training started from: b["wanted"] holds whichever it is).
     With it, for NOTES: how far the choices moved from those the games were played with, and how open they are, summed for
     fights and for the choices between them, and how many decisions each sum covers."""
     scores, value, win = model(w, b, slots)
@@ -70,6 +77,23 @@ def losses(model, w, b, slots):
     kl, fight, run = ratio - 1 - moved, b["fight"] * b["keep"], (1 - b["fight"]) * b["keep"]
     notes = mx.stack([(kl * fight).sum(), (kl * run).sum(), (entropy * fight).sum(), (entropy * run).sum(), fight.sum(), run.sum()])
     return (each * b["keep"]).sum(), mx.stop_gradient(notes)
+
+
+def chances(model, w, lessons):
+    """What a model with fixed weights would choose in every decision of a round: its log-chances for every option, flat like
+    follow.wanted gives the teacher's. For --guide-with start, where that model is the one this training started from."""
+    out = np.zeros(len(lessons.flat["option_kinds"]), np.float32)
+    order, start = np.argsort(-lessons.length, kind="stable"), 0
+    while start < len(order):  # pieces as Lessons.pieces cuts them, so the compiled layers are reused
+        count = max(COUNT_STEP, lessons.budget // up(int(lessons.length[order[start]]), LENGTH_STEP) // COUNT_STEP * COUNT_STEP)
+        rows = order[start:start + count]
+        b, slots = lessons.take(rows)
+        logs = np.array(cm.log_softmax(model(w, b, slots)[0]))[:len(rows)]
+        mask = np.array(b["option_mask"])[:len(rows)] > 0
+        spots = lessons.starts[rows, 5:6] + np.arange(mask.shape[1])
+        out[spots[mask]] = logs[mask]
+        start += count
+    return out
 
 
 class Learner(Follower):
@@ -165,7 +189,7 @@ def check(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--start", type=Path, default=LAB / "runs" / "follow-cards" / "latest.pt", help="the model to begin with (only if there is no save yet)")
-    p.add_argument("--teacher", type=Path, required=True, help="regent's model, to be guided by at first")
+    p.add_argument("--teacher", type=Path, required=True, help="regent's model, to be guided by at first (with --guide-with start it only tells what the game holds)")
     p.add_argument("--tag", default="")
     p.add_argument("--workers", type=int, default=64)
     p.add_argument("--decisions", type=int, default=131072, help="per round")
@@ -179,6 +203,9 @@ def main():
     p.add_argument("--average", type=float, default=0.05)
     p.add_argument("--guide", type=float, default=0.5)
     p.add_argument("--guide-minutes", type=float, default=60)
+    p.add_argument("--guide-least", type=float, default=0, help="the guiding never falls below this: a small lasting pull keeps what the model already does well")
+    p.add_argument("--guide-with", choices=["teacher", "start"], default="teacher",
+                   help="what guides: the teacher's choices, or those of the model this training started from (kept as anchor.pt in the run's folder)")
     p.add_argument("--test-minutes", type=float, default=60)
     p.add_argument("--test-runs", type=int, default=480)
     p.add_argument("--test-first", action="store_true", help="test before the first round even when going on from a save")
@@ -207,6 +234,18 @@ def main():
     if saved.exists():
         opt.load_state_dict(old["opt"])
         step, decisions, spent, rounds = old["step"], old["decisions"], old["seconds"], old.get("rounds", 0)
+    anchor, kept = None, folder / "anchor.pt"
+    if args.guide_with != "start" and saved.exists() and kept.exists():
+        raise SystemExit(f"This training is pulled towards the model it started from ({kept}): go on with --guide-with start.")
+    if args.guide_with == "start":  # the weights it started from, kept once and for all: going on from a save must not move them
+        if not saved.exists():  # a new start, also after one that ended before its first save
+            torch.save(dict(net=net.state_dict(), info=info), folder / "anchor.tmp")
+            (folder / "anchor.tmp").replace(kept)
+        elif not kept.exists():
+            raise SystemExit(f"{kept} is missing: this training was not started with --guide-with start.")
+        first = copy.deepcopy(net)
+        first.load_state_dict(torch.load(kept, map_location="cpu", weights_only=True)["net"])
+        anchor = (cm.Cards(info, compile_stack=True), cm.from_torch(first))
     learner = Learner(cm.Cards(info), *from_save(net, opt))
     steady = {k: v for k, v in learner.w.items()}
     if saved.exists() and "steady" in old:
@@ -284,8 +323,10 @@ def main():
             if actor.problem:
                 raise actor.problem
             data = Data([q[0] for q in parts] + [g[0] for g in others], info, "cpu")
-            guided = args.guide * max(0.0, 1 - spent / 60 / max(1e-6, args.guide_minutes))
-            r = Round(data, info, guide if guided > 0 else None, args.budget, args, guided)  # not guided: the teacher is not asked
+            guided = max(args.guide_least, args.guide * max(0.0, 1 - spent / 60 / max(1e-6, args.guide_minutes)))
+            r = Round(data, info, guide if guided > 0 and not anchor else None, args.budget, args, guided)  # the teacher is asked only if it guides
+            if anchor and guided > 0:
+                r.flat["wanted"] = chances(*anchor, r)
             loss, noted = 0.0, np.zeros(6)
             for _ in range(args.epochs):
                 for at in np.array_split(rng.permutation(r.n), max(1, round(r.n / args.minibatch))):

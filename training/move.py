@@ -33,7 +33,7 @@ def lendable(path):
 
 GAME_PORT = 8792  # beside the hub's, so that a running training is not disturbed
 
-FILES = ("latest.pt", "log.jsonl", "tests.jsonl")
+FILES = ("latest.pt", "log.jsonl", "tests.jsonl", "anchor.pt")  # anchor.pt: only with selfplay.py --guide-with start
 
 
 def give(run, settings):
