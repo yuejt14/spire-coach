@@ -1,15 +1,17 @@
 using Godot;
 using MegaCrit.Sts2.Core.Nodes.Cards;
+using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 
 namespace SpireCoach;
 
 /// <summary>
 /// A glowing line around an option that follows the shape of its own picture: a copy of the picture is drawn into a group
-/// and a shader keeps only the rim. What has no plain picture (an enemy, the boss on the map) gets four corners instead.
+/// and a shader keeps only the rim. In the hand the cards that lie over it are drawn too, and hide the rim behind them. What has no plain picture (an enemy, the boss on the map) gets four corners instead.
 /// </summary>
 public sealed class Outline
 {
-    // The rim is measured in game pixels; "unit" is how many screen pixels one of them takes.
+    // The option is drawn in red, what lies over it in black: so the red is how much of the option is seen, and the rest of the
+    // opacity belongs to what covers it. The rim is measured in game pixels; "unit" is how many screen pixels one of them takes.
     private const string Code = """
         shader_type canvas_item;
         render_mode unshaded;
@@ -21,17 +23,28 @@ public sealed class Outline
             float a = 0.0;
             for (int i = 0; i < 16; i++) {
                 float w = (float(i) + turn) * TAU / 16.0;
-                a = max(a, textureLod(screen, at + vec2(cos(w), sin(w)) * r * unit * px, 0.0).a);
+                a = max(a, textureLod(screen, at + vec2(cos(w), sin(w)) * r * unit * px, 0.0).r);
             }
             return a;
         }
         void fragment() {
-            float inside = smoothstep(0.25, 0.6, textureLod(screen, SCREEN_UV, 0.0).a);
+            vec4 here = textureLod(screen, SCREEN_UV, 0.0);
+            float inside = smoothstep(0.25, 0.6, here.r);
+            float covered = smoothstep(0.25, 0.6, here.a - here.r);
             float line = smoothstep(0.25, 0.6, max(ring(SCREEN_UV, SCREEN_PIXEL_SIZE, 2.0, 0.0), ring(SCREEN_UV, SCREEN_PIXEL_SIZE, 4.0, 0.5)));
             float soft = 0.0;
             for (int i = 1; i <= 5; i++) soft += smoothstep(0.25, 0.6, ring(SCREEN_UV, SCREEN_PIXEL_SIZE, 4.0 + 2.4 * float(i), 0.5 * float(i))) / 5.0;
-            float a = max(line, soft * soft * 0.55 * glow) * (1.0 - inside);
+            float a = max(line, soft * soft * 0.55 * glow) * (1.0 - inside) * (1.0 - covered);
             COLOR = vec4(tint.rgb, a * tint.a);
+        }
+        """;
+
+    private const string Flat = """
+        shader_type canvas_item;
+        render_mode unshaded;
+        uniform float option = 1.0;
+        void fragment() {
+            COLOR = vec4(option, 0.0, 0.0, texture(TEXTURE, UV).a);
         }
         """;
 
@@ -42,12 +55,18 @@ public sealed class Outline
     private readonly ShaderMaterial _shader = new() { Shader = new Shader { Code = Code } };
     private readonly List<Line2D> _corners = [];
     private readonly List<(CanvasItem From, Node2D Holder, CanvasItem Copy)> _parts = [];
+    private readonly ShaderMaterial _option = new(), _cover = new();
+    private List<NHandCardHolder> _over = [];
     private Control? _on;
+    private bool _plain;
 
     public Outline(Node layer, Color color)
     {
         _shader.SetShaderParameter("tint", color);
         _group.Material = _shader;
+        _option.Shader = _cover.Shader = new Shader { Code = Flat };
+        _option.SetShaderParameter("option", 1f);
+        _cover.SetShaderParameter("option", 0f);
         layer.AddChild(_group);
         for (int i = 0; i < 4; i++)
         {
@@ -64,13 +83,23 @@ public sealed class Outline
     /// <summary>Goes around this option from now on, or around nothing.</summary>
     public void Around(Control? on, bool corners = false)
     {
-        _on = on;
-        var from = on == null || corners ? [] : Shape(on);
+        (_on, _plain) = (on, corners);
+        Build();
+    }
+
+    private void Build()
+    {
+        var from = _on == null || _plain ? [] : Shape(_on);
+        int own = from.Count;
+        _over = own == 0 ? [] : Over(_on!);
+        foreach (var holder in _over) from.AddRange(Shape(holder));
         if (from.Count == _parts.Count && from.Zip(_parts).All(p => ReferenceEquals(p.First, p.Second.From) && Buttons.Alive(p.Second.From))) return;
         foreach (var (_, holder, _) in _parts) holder.QueueFree();
         _parts.Clear();
-        foreach (var part in from)
+        for (int i = 0; i < from.Count; i++)
         {
+            var part = from[i];
+            var material = i < own ? _option : _cover;
             CanvasItem copy = part switch
             {
                 NinePatchRect n => new NinePatchRect
@@ -86,10 +115,11 @@ public sealed class Outline
                 Sprite2D s => new Sprite2D { Centered = s.Centered, Offset = s.Offset },
                 _ => throw new InvalidOperationException(part.GetType().Name),
             };
+            copy.Material = material;
             if (part.Name == "Frame")
             {
                 // The frame is open where the card's art is: close it, or the line would run around the opening too.
-                var art = new ColorRect { MouseFilter = Control.MouseFilterEnum.Ignore };
+                var art = new ColorRect { Material = material, MouseFilter = Control.MouseFilterEnum.Ignore };
                 copy.AddChild(art);
                 art.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect, Control.LayoutPresetMode.Minsize, 14);
             }
@@ -103,6 +133,7 @@ public sealed class Outline
     /// <summary>Every frame: moves along with the option. The rectangle is the option's place on screen.</summary>
     public void Follow(bool seen, Rect2 area, float glow)
     {
+        if (seen && _on != null && !_plain && !_over.SequenceEqual(Over(_on))) Build(); // another card came to the front
         bool traced = _parts.Count > 0;
         _group.Visible = seen && traced;
         foreach (var line in _corners) line.Visible = seen && !traced;
@@ -134,6 +165,15 @@ public sealed class Outline
                 case Sprite2D s: ((Sprite2D)copy).Texture = s.Texture; break;
             }
         }
+    }
+
+    /// <summary>The cards in the hand that lie over this one: the game draws them from left to right, and the one under the mouse last.</summary>
+    private static List<NHandCardHolder> Over(Control on)
+    {
+        if (on.GetParent() is not NHandCardHolder mine || mine.GetParent() is not { } hand) return [];
+        return hand.GetChildren().OfType<NHandCardHolder>()
+            .Where(h => h != mine && h.IsVisibleInTree() && !h.IsQueuedForDeletion() && (h.ZIndex > mine.ZIndex || h.ZIndex == mine.ZIndex && h.GetIndex() > mine.GetIndex()))
+            .OrderBy(h => h.ZIndex).ToList();
     }
 
     /// <summary>The pictures that make up the option's shape.</summary>
