@@ -109,6 +109,10 @@ class Actor:
                 if WINDOWS:
                     if kernel.WaitForSingleObject(self.ready, 50) != 0:
                         continue
+                    # Every question adds one to the counter, but a batch answers many: take the rest off too, before reading the states.
+                    # Otherwise the counter reaches its end (after 6 minutes at 2,900 questions/s), and the games break.
+                    while kernel.WaitForSingleObject(self.ready, 0) == 0:
+                        pass
                     who = np.flatnonzero(self.state.copy())  # a copy, because games keep raising their hands meanwhile
                 else:
                     if not self.waiting.poll(50):
