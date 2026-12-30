@@ -3,7 +3,10 @@
   designs.py teach <design> [--epochs]   learn from the games in lab/lessons (made by record.py), judged on games kept aside
   designs.py follow <design> --lessons lab/runs/RUN/lessons --teacher lab/runs/RUN/latest.pt
                                          learn without end from the games a running training keeps (train.py --lessons)
-  designs.py train <design> --minutes N  go on by playing, first still guided by the teacher"""
+  designs.py train <design> --minutes N  go on by playing, first still guided by the teacher
+  designs.py train cards --minutes 0 --start lab/runs/follow-cards/latest.pt --teacher FILE --workers 64
+                                         without end (until a STOP file), saving every 10 minutes and going on from the save,
+                                         with an A10 test every --test-minutes; on a Mac the graphics chip answers in MLX"""
 import argparse
 import copy
 import ctypes
@@ -254,32 +257,55 @@ def train(args):
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "STOP").unlink(missing_ok=True)
     net, opt = fresh(args.design, info)
-    net.load_state_dict(torch.load(LESSONS / f"taught_{args.design}.pt", map_location=DEVICE, weights_only=True)["net"])
+    saved = folder / "latest.pt"
+    began, spent, step, decisions, problems, notes = time.time(), 0.0, 0, 0, {}, []
+    if saved.exists():  # go on where it stopped
+        old = torch.load(saved, map_location=DEVICE, weights_only=True)
+        net.load_state_dict(old["net"]), opt.load_state_dict(old["opt"])
+        steady = copy.deepcopy(net)
+        steady.load_state_dict(old["steady"])
+        step, decisions, spent = old["step"], old["decisions"], old["seconds"]
+        print(f"going on after {step} rounds, {decisions:,} decisions, {spent / 60:.0f} minutes", flush=True)
+    else:
+        start = args.start or LESSONS / f"taught_{args.design}.pt"
+        net.load_state_dict(torch.load(start, map_location=DEVICE, weights_only=True)["net"])
+        steady = copy.deepcopy(net)  # the average of its recent selves plays the tests
     for group in opt.param_groups:
         group["lr"] = args.lr
-    steady = copy.deepcopy(net)  # the average of its recent selves plays the tests
     actor = Actor(args.workers, info)
-    actor.net = net
+    mlx = DEVICE == "mps" and args.design == "cards"
+    if mlx:  # on a Mac the graphics chip answers in MLX (training/mac/brain_mlx.py): more than twice as fast as PyTorch there
+        import sys
+        sys.path.insert(0, str(Path(__file__).parent / "mac"))
+        from brain_mlx import MlxBrain
+    playing = lambda model: MlxBrain(model, info) if mlx else model
+    actor.net = playing(net)
     workers = Workers(args.workers, f"design-{args.design}{args.tag}-", args.quiet, actor)
     if args.cores:
         for w in workers.all:
             ctypes.windll.kernel32.SetProcessAffinityMask(ctypes.c_void_p(int(w.process._handle)), ctypes.c_size_t((1 << 2 * args.cores) - 1))
     log = open(folder / "log.jsonl", "a")
-    began, spent, step, decisions, problems, notes = time.time(), 0.0, 0, 0, {}, []
 
     def test(kind):
-        actor.net = steady
+        actor.net = playing(steady)
         runs, _ = workers.test(0, 10, 900_000_000, args.test_runs)
-        actor.net = net
+        actor.net = playing(net)
         line = dict(kind=kind, minutes=round(spent / 60, 1), decisions=decisions, **score(runs))
         print("  test " + show(f"ascension 10, {kind}", line), flush=True)
         with open(folder / "tests.jsonl", "a") as f:
             f.write(json.dumps(line) + "\n")
 
-    test("taught")
+    def save():
+        new = folder / "latest.tmp"
+        torch.save(dict(net=net.state_dict(), steady=steady.state_dict(), opt=opt.state_dict(), info=info, step=step, decisions=decisions, seconds=spent), new)
+        new.replace(saved)
+
+    if step == 0:
+        test("taught")
+    last_save, last_test = time.time(), time.time()
     share = args.decisions // args.workers
     # Only time spent playing and learning counts, so tests cost neither design anything.
-    while spent < args.minutes * 60 and not (folder / "STOP").exists():
+    while (args.minutes == 0 or spent < args.minutes * 60) and not (folder / "STOP").exists():
         t0, asked = time.time(), actor.answered
         parts = workers.each(lambda i, w: w.collect(share, 1 + i * 25_000_000 % 800_000_000 + workers.restarts * 997 + i // 32 * 5_000_000, 10, args.lam))
         t1 = time.time()
@@ -292,6 +318,9 @@ def train(args):
             for a, b in zip(steady.parameters(), net.parameters()):
                 a.lerp_(b, args.average)
         settle(DEVICE)
+        if mlx:
+            actor.net = playing(net)  # the games go on with the model just learned
+            torch.mps.empty_cache()
         t2 = time.time()
         if not np.isfinite(stats["value_loss"]):
             raise SystemExit("The learning broke down (not a number).")
@@ -305,10 +334,17 @@ def train(args):
         actor.batches = 0
         log.write(json.dumps(line) + "\n")
         log.flush()
+        if time.time() - last_save > 600:
+            save()
+            last_save = time.time()
+        if args.minutes == 0 and time.time() - last_test > args.test_minutes * 60:
+            save()
+            test(f"after {decisions / 1e6:,.1f} M")
+            last_test = time.time()
         if step <= 3 or step % 10 == 0:
             print(f"round {step}: {decisions:,} decisions, {spent / 60:.1f} min, won {line.get('win', 0):.1%}, floor {line.get('floor', 0):.1f}, play {line['play']}s ({line['batch']} games at once), learn {line['learn']}s, "
                   f"explained {stats['explained']:.2f}, kl {stats['fight_kl']:.4f}/{stats['run_kl']:.4f}, entropy {stats['fight_entropy']:.2f}/{stats['run_entropy']:.2f}", flush=True)
-    torch.save(dict(net=net.state_dict(), steady=steady.state_dict(), opt=opt.state_dict(), info=info, step=step, decisions=decisions, seconds=spent), folder / "latest.pt")
+    save()
     if args.minutes > 0:
         test("trained")
     print(f"problems: {problems}, game errors {sum(q['gameErrors'] for q in notes)}, replaced workers {workers.restarts}, {(time.time() - began) / 60:.1f} minutes in all", flush=True)
@@ -380,6 +416,8 @@ if __name__ == "__main__":
     p.add_argument("--guide", type=float, default=0.5)
     p.add_argument("--guide-minutes", type=float, default=15)
     p.add_argument("--test-runs", type=int, default=480)
+    p.add_argument("--test-minutes", type=float, default=60, help="train --minutes 0: how often to test at A10")
+    p.add_argument("--start", type=Path, help="train: the model to start from, for example lab/runs/follow-cards/latest.pt")
     p.add_argument("--tag", default="")
     p.add_argument("--lessons", type=Path, default=LESSONS, help="folder with the games_*.npz to learn from, for example lab/runs/regent/lessons")
     p.add_argument("--passes", type=int, default=3, help="follow: how often each lesson file is learned from")

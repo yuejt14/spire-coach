@@ -21,14 +21,22 @@ WIDTH_STEP = 16
 
 
 class MlxBrain:
-    def __init__(self, torch_net, info, half=True):
+    def __init__(self, torch_net, info, half=True, weights=None):
+        """weights: MLX weights by name (as a learner in MLX keeps them) instead of a PyTorch model."""
         self.info, self.half = info, half
         self.model = Cards(info, fast=half, compile_stack=True)
-        self.w = from_torch(torch_net)
+        self.w = dict(weights) if weights is not None else from_torch(torch_net)
         if half:  # weights that only enter multiplications in bf16 can be kept in bf16 (as Learner.cast_once does)
             self.w = {k: v.astype(BF16) if self.model.multiplied(k) else v for k, v in self.w.items()}
         mx.eval(self.w, self.model.steps)  # everything made here is worked out here, not later in the answering thread
         self.stream = None  # made in the thread that answers: MLX keeps its work queues per thread
+
+    def load(self, weights):
+        """New weights for the next answers. The compiled code stays (it takes the weights as an input), so no warming up again.
+        One reference is swapped, so an answer in progress finishes with the old weights."""
+        w = {k: v.astype(BF16) if self.half and self.model.multiplied(k) else v for k, v in weights.items()}
+        mx.eval(w)
+        self.w = w
 
     @staticmethod
     def padded(n):
