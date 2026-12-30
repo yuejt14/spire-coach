@@ -1,6 +1,10 @@
 """How fast can this computer learn? Takes about a minute. Needs only PyTorch: no game, no saves, no network.
 It uses made-up decisions of about the usual size, and does the same work per decision as the real training.
-  python speed.py [--device cuda|mps|cpu] [--seconds 5]"""
+  python speed.py [--device cuda|mps|cpu] [--seconds 5]
+To tune one design for a computer (the plain call above stays the benchmark that compares computers):
+  python speed.py --only cards --budget 12000        smaller pieces (the design's own size: see nets.py)
+  python speed.py --only cards --numbers fp16        16-bit numbers of the other kind (speed only: real learning would need more care)
+  python speed.py --only cards --compile             PyTorch's compiler; on Windows it needs Microsoft's C++ compiler"""
 import argparse
 import platform
 import time
@@ -54,16 +58,18 @@ def wait(device):
         getattr(torch, device).synchronize()
 
 
-def measure(name, net, parts, per_step, device, seconds):
-    """Learning steps like the real ones: forwards, backwards and an update of the weights. Returns decisions per second of the best third."""
+def measure(name, net, parts, per_step, device, seconds, numbers="bf16", run=None):
+    """Learning steps like the real ones: forwards, backwards and an update of the weights. Returns decisions per second of the best third.
+    run: the model to call, when it is a compiled copy of net."""
     opt = torch.optim.Adam(net.parameters(), lr=1e-5)
+    run = run or net
     speeds, began = [], time.perf_counter()
     while time.perf_counter() - began < seconds or len(speeds) < 4:
         t = time.perf_counter()
         opt.zero_grad(set_to_none=True)
         for b in parts:
-            with torch.autocast(device, torch.bfloat16):
-                scores, value, win = net(b)
+            with torch.autocast(device, torch.float16 if numbers == "fp16" else torch.bfloat16, enabled=numbers != "32"):
+                scores, value, win = run(b)
             logs = torch.log_softmax(scores.float(), -1)
             entropy = -(logs.exp() * logs * b["option_mask"]).sum(-1)
             judged = net.value_loss(value, b["returns"]) if hasattr(net, "value_loss") else (value.float() - b["returns"]).square()
@@ -82,14 +88,23 @@ def main():
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     p.add_argument("--seconds", type=float, default=5)
     p.add_argument("--batch", type=int, default=4096)
+    p.add_argument("--only", choices=["small", "summary", "cards"], help="measure this design alone")
+    p.add_argument("--budget", type=int, help="places a piece, in place of the design's own")
+    p.add_argument("--numbers", choices=["bf16", "fp16", "32"], default="bf16")
+    p.add_argument("--compile", action="store_true", help="with torch.compile")
     a = p.parse_args()
     print(f"{platform.system()} {platform.machine()}, PyTorch {torch.__version__}, on {a.device}", flush=True)
     if a.device == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
     torch.manual_seed(1)
     batch = a.batch
-    for name, make in (("small (today's training)", RunNet), ("summary design", DESIGNS["summary"]), ("card-by-card design", DESIGNS["cards"])):
-        measure(name, make(INFO).to(a.device), pieces(batch, INFO, a.device, getattr(make, "budget", 1 << 30)), batch, a.device, a.seconds)
+    for key, name, make in (("small", "small (today's training)", RunNet), ("summary", "summary design", DESIGNS["summary"]), ("cards", "card-by-card design", DESIGNS["cards"])):
+        if a.only not in (None, key):
+            continue
+        net = make(INFO).to(a.device)
+        parts = pieces(batch, INFO, a.device, a.budget or getattr(make, "budget", 1 << 30))
+        changed = [f"{len(parts)} pieces of {a.budget} places"] * bool(a.budget) + [f"numbers {a.numbers}"] * (a.numbers != "bf16") + ["compiled"] * a.compile
+        measure(name + (" (" + ", ".join(changed) + ")" if changed else ""), net, parts, batch, a.device, a.seconds, a.numbers, torch.compile(net, dynamic=True) if a.compile else None)
 
 
 if __name__ == "__main__":
