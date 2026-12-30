@@ -58,7 +58,7 @@ public static class Entry
             GD.Print($"[SpireCoach] model from {folder}");
             using var meta = JsonDocument.Parse(File.ReadAllText(json));
             int unknown = Vocabulary.Load(meta.RootElement);
-            var net = new Net();
+            var net = new EitherNet(); // regent's design or the bigger one: the file's size says which
             var weights = MemoryMarshal.Cast<byte, float>(File.ReadAllBytes(bin));
             net.Load(weights);
             LiveRules.Install();

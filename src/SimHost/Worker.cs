@@ -43,7 +43,7 @@ public class ModelBrain(IScorer net, Random? sample) : IBrain, IRunBrain
 /// </summary>
 public sealed class Worker(Pump pump, CharacterModel hero, Stream input, Stream output, IScorer? remote = null)
 {
-    private readonly Net _net = new();
+    private readonly EitherNet _net = new(); // regent's design, or the bigger one when its weights come
     /// <summary>Who scores the options: the model on the graphics card if there is one, else the one in here.</summary>
     private IScorer Scorer => remote ?? _net;
     private readonly BinaryReader _from = new(input);

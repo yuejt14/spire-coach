@@ -27,6 +27,7 @@
   <!-- The model and what it sees, exactly as in training. -->
   <ItemGroup>
     <Compile Include="..\SimHost\Net.cs" Link="Shared\Net.cs" />
+    <Compile Include="..\SimHost\CardNet.cs" Link="Shared\CardNet.cs" />
     <Compile Include="..\SimHost\Observation.cs" Link="Shared\Observation.cs" />
     <Compile Include="..\SimHost\Decision.cs" Link="Shared\Decision.cs" />
     <Compile Include="..\SimHost\MapView.cs" Link="Shared\MapView.cs" />

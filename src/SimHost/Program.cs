@@ -102,7 +102,7 @@ internal static class Runner
             // hiddentest <weights file> <ascension> <firstSeed> <seconds> [unsorted]: does the model see anything a player cannot?
             LiveRules.Install();
             MissingScreens.Install();
-            var player = new Net();
+            var player = new EitherNet(); // either design: the file's size says which
             player.Load(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(File.ReadAllBytes(args[1])));
             Observation.SortPiles = !args.Contains("unsorted");
             var time = System.Diagnostics.Stopwatch.StartNew();

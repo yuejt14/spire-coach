@@ -118,6 +118,14 @@ class Block(nn.Module):
 class CardByCard(Base):
     budget = 48_000
 
+    def flat(self):
+        """All weights in the order CardNet.cs reads them: the tables as they are, layers one row per input and then their bias."""
+        parts = []
+        for name, p in self.named_parameters():
+            module = self.get_submodule(name.rsplit(".", 1)[0])
+            parts.append(p.t() if isinstance(module, nn.Linear) and name.endswith(".weight") else p)
+        return torch.cat([p.detach().reshape(-1) for p in parts]).float().cpu().numpy()
+
     def __init__(self, info, d=256, layers=6, heads=8):
         super().__init__()
         self.tables(info, d, d)

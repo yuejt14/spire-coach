@@ -45,7 +45,7 @@ public sealed record Advice(string Place, string Where, IReadOnlyList<Tip> Tips,
 /// graphics does in training (SimHost's Fight.cs and FullRun.cs), from the real game's state and its open screen.
 /// It only reads the game; AutoPlay.cs is the only part that chooses anything, and only while the player lets it.
 /// </summary>
-public sealed class Advisor(Net net)
+public sealed class Advisor(IScorer net)
 {
     private const BindingFlags Any = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
     private readonly Observation _seen = new();
