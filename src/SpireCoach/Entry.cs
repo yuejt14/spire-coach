@@ -47,7 +47,7 @@ public static class Entry
     /// <summary>Reads model.bin and model.json from the mod's folder (written by training/export_model.py).</summary>
     private static (Advisor? Advisor, string About) LoadModel(string version)
     {
-        string head = $"Spire Coach · game {version} · F3 hides";
+        string head = $"Spire Coach · game {version}";
         try
         {
             // The mod's own folder; if the game loaded the mod from memory, the usual place in the game's folder.

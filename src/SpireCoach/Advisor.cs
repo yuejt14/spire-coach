@@ -16,10 +16,14 @@ using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Events;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Combat;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Nodes.Events.Custom;
 using MegaCrit.Sts2.Core.Nodes.Events.Custom.CrystalSphere;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.Capstones;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
@@ -30,16 +34,16 @@ using SimHost;
 
 namespace SpireCoach;
 
-/// <summary>One choice the model likes, and how likely it would pick it.</summary>
-public sealed record Tip(string Label, float Chance);
+/// <summary>One choice, how strongly the model prefers it, and the game's own objects behind it. Same counts equal ones, such as two Defends.</summary>
+public sealed record Tip(string Label, float Chance, Option? Fight, RunOption? Between, int Same = 1);
 
-/// <summary>What the model says about the decision on screen.</summary>
-public sealed record Advice(string Place, IReadOnlyList<Tip> Tips, float WinChance, int Options);
+/// <summary>What the model says about the decision on screen: its favourite first. All holds every single option, so that each can carry its chance.</summary>
+public sealed record Advice(string Place, string Where, IReadOnlyList<Tip> Tips, IReadOnlyList<Tip> All, float WinChance, string Key);
 
 /// <summary>
 /// Finds the decision the player faces right now and asks the model about it. It builds the same decision as the game without
 /// graphics does in training (SimHost's Fight.cs and FullRun.cs), from the real game's state and its open screen.
-/// It only reads the game; it never chooses anything.
+/// It only reads the game; AutoPlay.cs is the only part that chooses anything, and only while the player lets it.
 /// </summary>
 public sealed class Advisor(Net net)
 {
@@ -47,6 +51,17 @@ public sealed class Advisor(Net net)
     private readonly Observation _seen = new();
     private string? _key;
     private Advice? _advice;
+
+    /// <summary>Things the game refused to hand over (some relics stop a purchase): they are no longer offered, as in training.</summary>
+    public readonly HashSet<object> Refused = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>The only thing that can be done, when there is nothing to choose.</summary>
+    public Tip? Forced { get; private set; }
+
+    /// <summary>Another screen, such as the deck, lies over the decision.</summary>
+    public bool Covered { get; private set; }
+
+    public static T? Peek<T>(object owner, string name) => Field<T>(owner, name);
 
     /// <summary>One decision: in a fight (Fight) or between fights (Between), with a text for every option.</summary>
     private sealed record Pending(string Place, Decision? Fight, RunDecision? Between, List<string> Labels);
@@ -56,11 +71,16 @@ public sealed class Advisor(Net net)
     /// <summary>The advice for what is on screen now, or null when there is nothing to decide. Worked out again only when something changed.</summary>
     public Advice? Look()
     {
+        Forced = null;
+        Covered = false;
         if (Run?.DebugOnlyGetState() is not RunState state || state.Players.Count == 0) return Clear();
         var me = LocalContext.GetMe(state.Players);
         if (me == null || !me.Creature.IsAlive) return Clear();
         var pending = Find(me, state, out bool keep);
+        Covered = keep || NCapstoneContainer.Instance is { InUse: true } || NModalContainer.Instance?.OpenModal != null
+            || NMapScreen.Instance is { IsOpen: true } && pending is { Place: not "Map" } && NOverlayStack.Instance?.Peek() == null;
         if (keep) return _advice;
+        if (pending is { Labels.Count: 1 }) Forced = Tips(pending, [1f])[0];
         if (pending == null || pending.Labels.Count < 2) return Clear();
         string key = pending.Place + "|" + string.Join("|", pending.Labels) + "|" + Snapshot(me);
         if (key == _key) return _advice;
@@ -71,15 +91,22 @@ public sealed class Advisor(Net net)
         var scores = net.Scores;
         float best = scores.Take(n).Max();
         var weights = scores.Take(n).Select(s => MathF.Exp(s - best)).ToArray();
-        float total = weights.Sum();
-        var tips = Enumerable.Range(0, n).Select(i => new Tip(pending.Labels[i], weights[i] / total)).OrderByDescending(t => t.Chance).ToList();
-        return _advice = new Advice(pending.Place, tips, net.WinChance, n);
+        // Equal choices (two Defends) count once, so that they don't take chance away from each other.
+        float total = pending.Labels.Select((label, i) => (label, i)).GroupBy(x => x.label).Sum(g => g.Max(x => weights[x.i]));
+        var all = Tips(pending, weights.Select(w => w / total).ToArray()).OrderByDescending(t => t.Chance).ToList();
+        var tips = all.GroupBy(t => t.Label).Select(g => g.First() with { Same = g.Count() }).ToList();
+        string where = $"Act {state.CurrentActIndex + 1} · Floor {state.TotalFloor}";
+        if (pending.Fight != null && me.PlayerCombatState is { } mine) where += $" · Turn {mine.TurnNumber} · Energy {mine.Energy}";
+        return _advice = new Advice(pending.Place, where, tips, all, net.WinChance, key);
     }
+
+    private static List<Tip> Tips(Pending pending, float[] chances) => pending.Labels
+        .Select((label, i) => new Tip(label, chances[i], pending.Fight?.Options[i], pending.Between?.Options[i])).ToList();
 
     private Advice? Clear() { _key = null; return _advice = null; }
 
     /// <summary>Numbers that change the advice without changing the options, such as health or energy.</summary>
-    private static string Snapshot(Player me)
+    public static string Snapshot(Player me)
     {
         var c = me.Creature;
         string s = $"{c.CurrentHp}/{c.MaxHp}/{c.Block}/{me.Gold}/{me.Potions.Count()}";
@@ -144,7 +171,8 @@ public sealed class Advisor(Net net)
                 return Between(me, state, "Rest site", options);
             }
             case MerchantRoom shop when NMerchantRoom.Instance?.Inventory is { IsOpen: true }: return Shop(me, state, shop.GetLocalInventory());
-            case TreasureRoom when Run.TreasureRoomRelicSynchronizer.CurrentRelics is { Count: > 0 } relics:
+            // Only once the chest is open: before that the player can't see what is in it.
+            case TreasureRoom when Run.TreasureRoomRelicSynchronizer.CurrentRelics is { Count: > 0 } relics && NRun.Instance?.TreasureRoom is { } chest && Field<bool>(chest, "_hasChestBeenOpened"):
                 return Between(me, state, "Chest", relics.Select(r => new RunOption(RunOptionKind.ChestRelic, r.Id.Entry, r)).Append(new(RunOptionKind.Leave, "leave")).ToList());
         }
         return null;
@@ -238,12 +266,14 @@ public sealed class Advisor(Net net)
         return Between(me, state, "Card reward", options);
     }
 
-    private static Pending? Rewards(Player me, RunState state, NRewardsScreen screen)
+    private Pending? Rewards(Player me, RunState state, NRewardsScreen screen)
     {
         var set = Field<RewardsSet>(screen, "_rewardsSet");
         // Gold is always taken, as in training.
-        var left = (Field<IEnumerable>(screen, "_rewardButtons")?.Cast<object>() ?? []).Select(b => b.GetType().GetProperty("Reward")?.GetValue(b)).OfType<Reward>()
-            .Where(r => r is not GoldReward).ToList();
+        // The game keeps a skipped card reward on the screen; in training it is gone, so it is not offered again.
+        var skipped = Field<IEnumerable>(screen, "_skippedRewardButtons")?.Cast<object>().ToHashSet(ReferenceEqualityComparer.Instance) ?? [];
+        var left = (Field<IEnumerable>(screen, "_rewardButtons")?.Cast<object>() ?? []).Where(b => !skipped.Contains(b)).Select(b => b.GetType().GetProperty("Reward")?.GetValue(b)).OfType<Reward>()
+            .Where(r => r is not GoldReward && !Refused.Contains(r)).ToList();
         var options = left.Where(r => r is not PotionReward || me.HasOpenPotionSlots)
             .Select(r => new RunOption(RunOptionKind.Reward, r switch { PotionReward p => p.Potion!.Id.Entry, RelicReward q => q.Relic!.Id.Entry, _ => r.GetType().Name }, r)).ToList();
         if (!me.HasOpenPotionSlots && left.Any(r => r is PotionReward)) { AddPotionUse(me, options); AddPotionDrop(me, options); }
@@ -263,11 +293,12 @@ public sealed class Advisor(Net net)
         return Between(me, state, "Map", options);
     }
 
-    private static Pending? Event(Player me, RunState state)
+    private Pending? Event(Player me, RunState state)
     {
         var e = Run.EventSynchronizer.GetLocalEvent();
         if (e == null) return null;
-        if (e is FakeMerchant { StartedFight: false } fake) return Shop(me, state, fake.Inventory);
+        if (e is FakeMerchant { StartedFight: false } fake)
+            return NRun.Instance?.EventRoom?.CustomEventNode is NFakeMerchant { Inventory.IsOpen: true } ? Shop(me, state, fake.Inventory) : null;
         if (e.IsFinished) return null;
         var options = new List<RunOption>();
         for (int i = 0; i < e.CurrentOptions.Count; i++)
@@ -275,12 +306,12 @@ public sealed class Advisor(Net net)
         return Between(me, state, "Event " + e.Id.Entry, options);
     }
 
-    private static Pending? Shop(Player me, RunState state, MerchantInventory shop)
+    private Pending? Shop(Player me, RunState state, MerchantInventory shop)
     {
         var options = new List<RunOption>();
         foreach (var entry in shop.AllEntries)
         {
-            if (!entry.IsStocked || !entry.EnoughGold || entry is MerchantPotionEntry && !me.HasOpenPotionSlots) continue;
+            if (!entry.IsStocked || !entry.EnoughGold || Refused.Contains(entry) || entry is MerchantPotionEntry && !me.HasOpenPotionSlots) continue;
             var label = entry switch
             {
                 MerchantCardEntry c => c.CreationResult!.Card.Id.Entry,
