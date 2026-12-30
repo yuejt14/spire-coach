@@ -78,7 +78,7 @@ public sealed class Advisor(Net net)
         if (me == null || !me.Creature.IsAlive) return Clear();
         var pending = Find(me, state, out bool keep);
         Covered = keep || NCapstoneContainer.Instance is { InUse: true } || NModalContainer.Instance?.OpenModal != null
-            || NMapScreen.Instance is { IsOpen: true } && pending is { Place: not "Map" } && NOverlayStack.Instance?.Peek() == null;
+            || NGame.Instance is { InspectCardScreen.Visible: true } or { InspectRelicScreen.Visible: true };
         if (keep) return _advice;
         if (pending is { Labels.Count: 1 }) Forced = Tips(pending, [1f])[0];
         if (pending == null || pending.Labels.Count < 2) return Clear();
@@ -125,7 +125,13 @@ public sealed class Advisor(Net net)
     {
         keep = false;
         bool fighting = CombatManager.Instance.IsInProgress && CombatManager.Instance.DebugOnlyGetState() != null;
-        switch (NOverlayStack.Instance?.Peek())
+        if (NMapScreen.Instance is { IsOpen: true } map)
+        {
+            if (!fighting && map is { IsTravelEnabled: true, IsTraveling: false }) return Map(me, state);
+            keep = true; // only having a look at the map
+            return null;
+        }
+        switch (Buttons.Overlay)
         {
             case null: break;
             case NCardRewardSelectionScreen s: return CardReward(me, state, s);
@@ -159,7 +165,6 @@ public sealed class Advisor(Net net)
             if (hand is { IsInCardSelection: true }) return HandPicking(me, hand);
             return Turn(me);
         }
-        if (NMapScreen.Instance is { IsOpen: true, IsTravelEnabled: true }) return Map(me, state);
         switch (state.CurrentRoom)
         {
             case EventRoom: return Event(me, state);
@@ -293,9 +298,15 @@ public sealed class Advisor(Net net)
         return Between(me, state, "Map", options);
     }
 
+    /// <summary>The event in this room. While the room is being entered the game has none yet and would throw.</summary>
+    public static EventModel? LocalEvent
+    {
+        get { try { return Run.EventSynchronizer.GetLocalEvent(); } catch (ArgumentOutOfRangeException) { return null; } }
+    }
+
     private Pending? Event(Player me, RunState state)
     {
-        var e = Run.EventSynchronizer.GetLocalEvent();
+        var e = LocalEvent;
         if (e == null) return null;
         if (e is FakeMerchant { StartedFight: false } fake)
             return NRun.Instance?.EventRoom?.CustomEventNode is NFakeMerchant { Inventory.IsOpen: true } ? Shop(me, state, fake.Inventory) : null;

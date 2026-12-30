@@ -83,8 +83,9 @@ public sealed class AutoPlay(Advisor advisor)
         _sinceChange += passed;
         if (RunManager.Instance?.DebugOnlyGetState() is not RunState state || state.Players.Count != 1) { Stop("The run is over"); return; }
         var me = LocalContext.GetMe(state.Players);
-        var top = NOverlayStack.Instance?.Peek();
+        var top = Buttons.Overlay;
         if (me == null || !me.Creature.IsAlive || top is NGameOverScreen) { Stop("The run is over"); return; }
+        if (NMapScreen.Instance is { IsOpen: true, IsTraveling: true }) return;
         if (NModalContainer.Instance?.OpenModal != null || advisor.Covered) { Status = "AI waits: close this screen first"; return; }
         Status = "AI is playing";
         if (state.TotalFloor != _floor) { _floor = state.TotalFloor; _tried.Clear(); }
@@ -151,7 +152,7 @@ public sealed class AutoPlay(Advisor advisor)
                 RestSiteRoom => NRun.Instance?.RestSiteRoom?.ProceedButton,
                 MerchantRoom => NRun.Instance?.MerchantRoom?.ProceedButton,
                 EventRoom when NRun.Instance?.EventRoom?.CustomEventNode is NFakeMerchant fake => Advisor.Peek<Control>(fake, "_proceedButton"),
-                EventRoom when RunManager.Instance.EventSynchronizer.GetLocalEvent()?.IsFinished == true => NRun.Instance?.EventRoom?.Layout?.OptionButtons.FirstOrDefault(Buttons.Ready),
+                EventRoom when Advisor.LocalEvent?.IsFinished == true => NRun.Instance?.EventRoom?.Layout?.OptionButtons.FirstOrDefault(Buttons.Ready),
                 _ => null,
             },
         };
@@ -178,6 +179,10 @@ public sealed class AutoPlay(Advisor advisor)
         switch (o.Kind)
         {
             case RunOptionKind.Card or RunOptionKind.PickCard: Pick(top, (CardModel)o.Item!); return;
+            case RunOptionKind.Path when Buttons.Of(tip) is NMapPoint point && Buttons.Ready(point):
+                // A click on a point that is scrolled out of view does nothing, so the map is told directly.
+                NMapScreen.Instance!.OnMapPointSelectedLocally(point);
+                return;
             case RunOptionKind.UsePotion when o.Item is FoulPotion foul && Buttons.Shop is { IsOpen: true }:
                 // It is thrown at the merchant, who stands behind the open shop.
                 Click(new Tip("", 1, null, new RunOption(RunOptionKind.Leave, "leave")));

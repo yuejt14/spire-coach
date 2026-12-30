@@ -30,10 +30,16 @@ namespace SpireCoach;
 /// <summary>Finds the card, button or map point on screen that belongs to a choice. It only looks things up.</summary>
 public static class Buttons
 {
+    /// <summary>
+    /// The screen that lies over the room, or null. An open map is in front of it, as in the game's own order (ActiveScreenContext):
+    /// after a fight the rewards stay underneath the map until the next room.
+    /// </summary>
+    public static IOverlayScreen? Overlay => NMapScreen.Instance is { IsOpen: true } ? null : NOverlayStack.Instance?.Peek();
+
     /// <summary>What the player would click for this choice, or null if it is not on screen.</summary>
     public static Control? Of(Tip tip)
     {
-        var top = NOverlayStack.Instance?.Peek() as Node;
+        var top = Overlay as Node;
         if (tip.Fight is { } f)
             return f.Kind switch
             {

@@ -104,7 +104,7 @@ public sealed class Marks
         {
             var m = _marks[i];
             Rect2 r = default;
-            bool seen = Buttons.Alive(m.On) && m.On!.IsVisibleInTree() && (r = Area(m.On)).Size is { X: >= 4, Y: >= 4 };
+            bool seen = Buttons.Alive(m.On) && m.On!.IsVisibleInTree() && (r = Area(m.On)).Size is { X: >= 4, Y: >= 4 } && m.On.GetViewportRect().Intersects(r);
             m.Frame.Visible = seen && m.Framed;
             m.Tag.Visible = seen;
             if (!seen) continue;

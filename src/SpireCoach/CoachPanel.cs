@@ -45,6 +45,7 @@ public sealed class CoachPanel
     private string _said = "";
     private Vector2? _dragFrom;
     private string? _failed;
+    private int _failures;
 
     public CoachPanel(SceneTree tree, Advisor? advisor, string about)
     {
@@ -132,6 +133,7 @@ public sealed class CoachPanel
             _panel.Visible = _show || playing || _news > 0 && _said.Length > 0;
             _panel.ResetSize();
             _failed = null;
+            _failures = 0;
         }
         catch (Exception e)
         {
@@ -140,7 +142,7 @@ public sealed class CoachPanel
             if (_failed != kind) GD.PrintErr($"[SpireCoach] failed: {e}");
             _failed = kind;
             _marks.Clear();
-            _auto?.Stop("AI play stopped: an error, see the log");
+            if (++_failures >= 10) _auto?.Stop("AI play stopped: an error, see the log"); // a room that is still being built can fail for a moment
             Show(null);
             _note.Text = "No advice here (an error, see the log).";
         }
