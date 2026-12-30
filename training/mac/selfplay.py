@@ -5,12 +5,14 @@ designs.py train on a Mac, whose learning in PyTorch manages about 450 decisions
     python training/mac/selfplay.py --start lab/runs/follow-cards/latest.pt --teacher lab/runs/regent-recorded/lessons/teacher.pt
 
 Runs until a file STOP in lab/runs/selfplay-cards; saves every 10 minutes (as PyTorch, the format of designs.py) and goes on
-from the save; tests at Ascension 10 every hour with the averaged model, on the same 480 runs as train.py.
+from the save; tests at Ascension 10 every hour with the averaged model, on the same 480 runs as train.py, and keeps the
+best-scoring save as best.pt (its "steady" model is the one tested; best.json says how well it did).
 For the first --guide-minutes it is also pulled towards the teacher's choices, less and less (as designs.py train)."""
 import argparse
 import copy
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -88,6 +90,7 @@ def main():
     p.add_argument("--guide-minutes", type=float, default=60)
     p.add_argument("--test-minutes", type=float, default=60)
     p.add_argument("--test-runs", type=int, default=480)
+    p.add_argument("--test-first", action="store_true", help="test before the first round even when going on from a save")
     p.add_argument("--minutes", type=float, default=0, help="0: until STOP")
     args = p.parse_args()
 
@@ -116,6 +119,7 @@ def main():
     workers = Workers(args.workers, f"selfplay{args.tag}-", True, actor)
     log = open(folder / "log.jsonl", "a")
     problems, began = {}, time.time()
+    best = json.loads((folder / "best.json").read_text()) if (folder / "best.json").exists() else dict(win=-1.0)
 
     def save():
         to_save(learner, net, opt)
@@ -135,10 +139,16 @@ def main():
         print("  test " + show(f"ascension 10, {kind}", line), f"({(time.time() - t) / 60:.1f} min)", flush=True)
         with open(folder / "tests.jsonl", "a") as f:
             f.write(json.dumps(line) + "\n")
+        if line["win"] > best["win"]:  # keep the best-scoring model (the tested one is the file's "steady", or the start's net)
+            shutil.copyfile(saved if saved.exists() else args.start, folder / "best.tmp")
+            (folder / "best.tmp").replace(folder / "best.pt")
+            best.update(win=line["win"], kind=kind, at=line["at"], decisions=decisions)
+            (folder / "best.json").write_text(json.dumps(best) + "\n")
+            print(f"  new best: {line['win']:.1%}, kept in best.pt", flush=True)
 
     try:
-        if rounds == 0:
-            test("start")
+        if rounds == 0 or args.test_first:
+            test("start" if rounds == 0 else f"go on at {decisions / 1e6:,.1f} M, lr {args.lr:g}")
         last_save = last_test = time.time()
         share = args.decisions // args.workers
         rng = np.random.default_rng()
