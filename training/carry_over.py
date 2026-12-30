@@ -53,22 +53,38 @@ def kind(table, name):
     return "option" if ".options." in name else "other"
 
 
+def list_of(table, k):
+    """Which list a row of a table belongs to: the card table holds the cards and the potions."""
+    return ("cards" if k[0] == "card" else "potions") if table == "cards" else table
+
+
 def plan(old, new, same):
-    """For every table, which old row each new row comes from (or None), and what was added and removed."""
-    renamed = {n: o for o, n in same.items()}
-    moves, report = {}, {}
-    for table in TABLES:
-        old_rows, new_rows = rows(old, table), rows(new, table)
-        where = {key: i for i, key in enumerate(old_rows)}
-        source = [where.get((k, renamed.get(name, name))) for k, name in new_rows]
-        moves[table] = (old_rows, new_rows, source)
+    """For every table, which old row each new row comes from (or None), and what was added and removed.
+    A rename counts only in the lists where its old name is gone and its new name is new: the same name can be in several lists."""
+    report = {}
     for name in LISTS:
         a, b = set(old[name]), set(new[name])
         report[name] = dict(kept=len(a & b), added=sorted(b - a), removed=sorted(a - b))
+    renamed = {name: {} for name in LISTS}  # list -> new name -> old name
     for o, n in same.items():
-        if not any(o in report[k]["removed"] and n in report[k]["added"] for k in LISTS):
+        lists = [k for k in LISTS if o in report[k]["removed"] and n in report[k]["added"]]
+        if not lists:
             raise SystemExit(f"--same {o}={n}: {o} must be gone and {n} new in the same list.")
+        for k in lists:
+            renamed[k][n] = o
+    moves = {}
+    for table in TABLES:
+        old_rows, new_rows = rows(old, table), rows(new, table)
+        where = {key: i for i, key in enumerate(old_rows)}
+        source = [where.get((k, renamed[list_of(table, k)].get(name, name))) for k, name in new_rows]
+        moves[table] = (old_rows, new_rows, source)
     return moves, report
+
+
+def differences(info, new_info):
+    """What changed besides the lists; any of it means the weights no longer fit."""
+    keys = sorted(k for k in set(info) | set(new_info) if k not in LISTS and k not in FOLLOWS and info.get(k) != new_info.get(k))
+    return ", ".join(f"{k} {info.get(k)} -> {new_info.get(k)}" for k in keys)
 
 
 def move_table(weight, old_rows, new_rows, source):
@@ -125,10 +141,8 @@ def new_game_info():
 def carry(old, new_info, rules, same):
     """The new save, built in memory from the old one."""
     info = old["info"]
-    different = sorted(k for k in set(info) | set(new_info) if k not in LISTS and k not in FOLLOWS and info.get(k) != new_info.get(k))
-    if different:
-        raise SystemExit("The game changed in more than its lists, so the weights no longer fit: "
-                         + ", ".join(f"{k} {info.get(k)} -> {new_info.get(k)}" for k in different))
+    if different := differences(info, new_info):
+        raise SystemExit("The game changed in more than its lists, so the weights no longer fit: " + different)
     moves, report = plan(info, new_info, same)
     net = RunNet(new_info)
     saved = dict(old)
@@ -176,6 +190,8 @@ def main():
             if names:
                 print(f"   {word}: " + ", ".join(names[:30]) + (f" and {len(names) - 30} more" if len(names) > 30 else ""))
     if args.dry_run:
+        if different := differences(old["info"], new_info):
+            print("It could not be carried over: the game changed in more than its lists, so the weights no longer fit: " + different)
         print("Nothing written (--dry-run).")
         return
     target.mkdir(parents=True)

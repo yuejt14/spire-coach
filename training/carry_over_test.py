@@ -20,7 +20,7 @@ from train import Data  # noqa: E402
 # Which lesson arrays hold numbers of which table.
 INDEXES = {"card_ids": "cards", "pile_cards": "cards", "card_marks": "marks", "pile_marks": "marks", "enemy_ids": "monsters",
            "relic_ids": "relics", "option_relics": "relics", "power_ids": "powers", "words": "words", "option_words": "words"}
-SAMPLE = 4096
+SAMPLE = 1 << 30  # every decision of the lesson file, the same ones "in use" was taken from
 
 
 def main():
@@ -55,10 +55,17 @@ def main():
         removed[name] = gone
         names = [n for n in info[name][1:] if n not in gone]
         # One name in use is renamed (cards and relics), so its row must follow the new name.
-        if name in ("cards", "relics"):
+        if name == "relics":
             was = sorted(n for n in names if n in in_use)[0]
             names = [f"RENAMED_{was}" if n == was else n for n in names]
             renamed[was] = f"RENAMED_{was}"
+        if name == "cards":
+            # Renamed to a name that a relic in use has already: the relic must keep its own row.
+            was = sorted(n for n in names if n in in_use)[0]
+            taken = sorted(rows(info, "relics")[i][1] for i in used["relics"] if rows(info, "relics")[i][1] not in info["cards"] and i > 1)[0]
+            names = [taken if n == was else n for n in names]
+            renamed[was] = taken
+            print(f"card {was} renamed to {taken}, the name of a relic in use")
         names += [f"MADE_UP_{name.upper()}_{i}" for i in range(3)]
         rng.shuffle(names)
         new[name] = ["?"] + names  # 0 stays the unknown row, as in the game
@@ -72,9 +79,13 @@ def main():
 
     # The same games, with every number moved to the new place.
     def mapping(table):
+        # A rename belongs to the list it was made in (the card's rename is not the relic's).
         keys_old, keys_new = rows(info, table), rows(new, table)
         where = {k: i for i, k in enumerate(keys_new)}
-        return np.array([where.get((k, renamed.get(n, n)), -1) for k, n in keys_old])
+        def target(k, n):
+            listed = ("cards" if k[0] == "card" else "potions") if table == "cards" else table
+            return renamed.get(n, n) if n in info[listed] and renamed.get(n, n) in new[listed] and n not in new[listed] else n
+        return np.array([where.get((k, target(k, n)), -1) for k, n in keys_old])
 
     moved = dict(lesson)
     for k, t in INDEXES.items():
@@ -110,7 +121,7 @@ def main():
     index = {n: i for i, (n, _) in enumerate(net.named_parameters())}
     i = index["cards.weight"]
     keys_old, keys_new = rows(info, "cards"), rows(new, "cards")
-    card = next(o for o in renamed if o in info["cards"])
+    card = next(o for o in renamed if o in info["cards"] and o not in new["cards"])
     pick, was = keys_new.index((("card", 0), renamed[card])), keys_old.index((("card", 0), card))
     made_up = next(j for j, (k, n) in enumerate(keys_new) if n.startswith("MADE_UP_"))
     a_old, a_new = old["opt"]["state"][i]["exp_avg"], saved["opt"]["state"][i]["exp_avg"]
