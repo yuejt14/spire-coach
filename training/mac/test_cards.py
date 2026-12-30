@@ -29,13 +29,14 @@ def main():
     p.add_argument("--copies", type=int, default=64)
     p.add_argument("--runs", type=int, default=480)
     p.add_argument("--ascension", type=int, default=10)
+    p.add_argument("--gather-ms", type=float, default=0, help="wait at most this long for the games answered last to ask again; 0: off")
     args = p.parse_args()
     save = torch.load(args.save, map_location="cpu", weights_only=True)
     info = save["info"]
     net = CardByCard(info).eval()
     net.load_state_dict(save.get("steady", save["net"]))
     actor = Actor(args.copies, info)
-    actor.net = MlxBrain(net, info)
+    actor.net, actor.gather = MlxBrain(net, info), args.gather_ms / 1000
     workers = Workers(args.copies, "test-cards-", True, actor)
     try:
         if any(workers.info[k] != info[k] for k in ("cards", "relics", "monsters", "words", "powers", "potions", "marks")):

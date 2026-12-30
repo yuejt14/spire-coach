@@ -4,6 +4,8 @@ designs.py train on a Mac, whose learning in PyTorch manages about 450 decisions
 
     python training/mac/selfplay.py --start lab/runs/follow-cards/latest.pt --teacher lab/runs/regent-recorded/lessons/teacher.pt
 
+    python training/mac/selfplay.py --teacher FILE --check     one learning step compared with PyTorch's, on recorded games
+
 Runs until a file STOP in lab/runs/selfplay-cards; saves every 10 minutes (as PyTorch, the format of designs.py) and goes on
 from the save; tests at Ascension 10 every hour with the averaged model, on the same 480 runs as train.py, and keeps the
 best-scoring save as best.pt (its "steady" model is the one tested; best.json says how well it did).
@@ -41,12 +43,17 @@ class Round(Lessons):
         for group in (fight, ~fight):  # fight moves and choices between fights are judged each on their own scale
             if group.sum() > 1:
                 adv[group] = (raw[group] - raw[group].mean()) / (raw[group].std() + 1e-6)
-        self.each |= dict(actions=data.flat["actions"].numpy().astype(np.int32), log_probs=data.flat["log_probs"].numpy(), adv=adv.astype(np.float32),
+        self.each |= dict(actions=data.flat["actions"].numpy().astype(np.int32), log_probs=data.flat["log_probs"].numpy(), adv=adv.astype(np.float32), fight=fight.astype(np.float32),
                           keep_open=np.where(fight, args.entropy_fight, args.entropy_run).astype(np.float32), guided=np.full(data.n, guided, np.float32))
 
 
+NOTES = ("fight_kl", "run_kl", "fight_entropy", "run_entropy")  # as designs.learn reports them; each averaged over its decisions
+
+
 def losses(model, w, b, slots):
-    """designs.py learn for one piece, summed: the clipped policy step, value and win, open choices, and while guided the teacher."""
+    """designs.py learn for one piece, summed: the clipped policy step, value and win, open choices, and while guided the teacher.
+    With it, for NOTES: how far the choices moved from those the games were played with, and how open they are, summed for
+    fights and for the choices between them, and how many decisions each sum covers."""
     scores, value, win = model(w, b, slots)
     logs = cm.log_softmax(scores)
     new = mx.take_along_axis(logs, b["actions"][:, None], axis=1)[:, 0]
@@ -56,19 +63,99 @@ def losses(model, w, b, slots):
     entropy = -(mx.exp(logs) * logs * b["option_mask"]).sum(-1)
     copy_ = (mx.exp(b["wanted"]) * (b["wanted"] - logs) * b["option_mask"]).sum(-1)
     each = policy + 0.25 * model.value_loss(value, b["returns"]) + 0.25 * cm.bce_with_logits(win, b["win_returns"]) - b["keep_open"] * entropy + b["guided"] * copy_
-    return (each * b["keep"]).sum()
+    kl, fight, run = ratio - 1 - moved, b["fight"] * b["keep"], (1 - b["fight"]) * b["keep"]
+    notes = mx.stack([(kl * fight).sum(), (kl * run).sum(), (entropy * fight).sum(), (entropy * run).sum(), fight.sum(), run.sum()])
+    return (each * b["keep"]).sum(), mx.stop_gradient(notes)
 
 
 class Learner(Follower):
     """follow.Follower (gradients added up over the pieces, clipped to 1, AdamW) with the losses above."""
 
     def __init__(self, model, weights, m, v, t):
-        import follow
-        kept, follow.losses = follow.losses, losses  # Follower builds its compiled step from follow.losses
-        try:
-            super().__init__(model, weights, m, v, t)
-        finally:
-            follow.losses = kept
+        super().__init__(model, weights, m, v, t, rule=losses)
+
+
+def check(args):
+    """One learning step on the same recorded decisions, from the same model, in PyTorch (32-bit on the processor, written out
+    as designs.learn does it) and with the Learner above. Nothing is saved. Ends with an error if they disagree."""
+    import torch.nn.functional as F
+    guide, info = teacher(args.teacher)
+    old = torch.load(args.start, map_location="cpu", weights_only=True)
+    path = sorted(args.lessons.glob("games_*.npz"))[-1]
+    with np.load(path) as f:
+        part = {k: f[k].astype(np.float32) if f[k].dtype == np.float16 else f[k].astype(np.int32) if f[k].dtype == np.int16 else f[k] for k in f.files}
+    data = Data([part], info, "cpu")
+    at = np.random.default_rng(1).permutation(data.n)[:512]
+    print(f"one step on {len(at)} decisions of {path.name}, model {args.start}, lr {args.lr:g}")
+    worst = 0.0
+
+    def start():
+        # With the optimiser's memory of the save, as in the middle of a training: a fresh one takes a first step that
+        # depends on little more than each gradient's sign, which tells less. A copy each time: PyTorch may keep the saved tensors.
+        net, opt = shell(info)
+        mine = copy.deepcopy(old)
+        net.load_state_dict(mine["net"])
+        if "opt" in mine:
+            opt.load_state_dict(mine["opt"])
+        for group in opt.param_groups:
+            group["lr"] = args.lr
+        return net, opt
+
+    for guided in (0.0, 0.3):
+        r = Round(data, info, guide, args.budget, args, guided)
+        net, opt = start()
+        before = {k: v.detach().clone() for k, v in net.state_dict().items()}
+        total, adv, wanted, sums = 0.0, torch.from_numpy(r.each["adv"]), torch.from_numpy(r.flat["wanted"]), np.zeros(6)
+        for rows in torch.from_numpy(at[np.argsort(-r.length[at], kind="stable")]).split(64):
+            b, fight = data.take(rows), data.fight[rows]
+            scores, value, win = net(b)
+            logs = torch.log_softmax(scores.float(), -1)
+            moved = logs.gather(1, b["actions"].unsqueeze(1)).squeeze(1) - b["log_probs"]
+            ratio, a = moved.exp(), adv[rows]
+            entropy = -(logs.exp() * logs * b["option_mask"]).sum(-1)
+            mask = b["option_mask"] > 0
+            aim = torch.zeros_like(logs)
+            aim[mask] = wanted[(data.starts[rows, 5:6] + torch.arange(mask.shape[1]))[mask]]
+            copied = (aim.exp() * (aim - logs) * b["option_mask"]).sum(-1)
+            loss = (-torch.min(ratio * a, ratio.clamp(0.8, 1.2) * a) + 0.25 * net.value_loss(value, b["returns"])
+                    + 0.25 * F.binary_cross_entropy_with_logits(win, b["win_returns"].clamp(0, 1), reduction="none")
+                    - torch.where(fight, args.entropy_fight, args.entropy_run) * entropy + guided * copied)
+            (loss.sum() / len(at)).backward()
+            total += loss.sum().item() / len(at)
+            kl, f = (ratio - 1 - moved).detach(), fight.float()
+            sums += [float((kl * f).sum()), float((kl * (1 - f)).sum()), float((entropy.detach() * f).sum()), float((entropy.detach() * (1 - f)).sum()), float(f.sum()), float((1 - f).sum())]
+        norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0).item()
+        opt.step()
+        ref = {k: v.detach() - before[k] for k, v in net.state_dict().items()}
+        size = np.sqrt(sum(float((v.double() ** 2).sum()) for v in ref.values()))
+        print(f"  guided {guided}: PyTorch 32-bit on the processor (yardstick): loss {total:.6f}, gradient norm {norm:.5f}")
+        # 32-bit must agree almost exactly (it does to about 0.001%); the optimiser's memory damps an error in the gradient about
+        # tenfold on its way into the step, so a looser limit would let a wrong entropy weight through. bf16 only rounds more.
+        for label, fast, where, most in (("MLX 32-bit on the processor", False, mx.cpu, 0.001), ("MLX bf16 on the graphics chip (as used)", True, mx.gpu, 0.1)):
+            mx.set_default_device(where)
+
+            def step(lessons):
+                net2, opt2 = start()
+                learner = Learner(cm.Cards(info, fast=fast), *from_save(net2, opt2))
+                ours, n2 = learner.step(lessons.pieces(at), len(at), args.lr)
+                to_save(learner, net2, opt2)
+                moved = {k: net2.state_dict()[k].double() - before[k].double() for k in ref}
+                return ours, n2, learner.notes, moved
+
+            ours, n2, notes, moved = step(r)
+            gap = np.sqrt(sum(float(((moved[k] - ref[k].double()) ** 2).sum()) for k in ref)) / size
+            noted = float(np.abs(notes - sums).max() / np.abs(sums).max())
+            print(f"    {label}: loss {ours:.6f}, gradient norm {n2:.5f}; step off by {gap:.3%}, the round's notes by {noted:.3%}")
+            worst = max(worst, gap / most, abs(ours - total) / abs(total) / most, abs(n2 - norm) / max(norm, 1e-9) / most, noted / most)
+            if guided == 0 and not fast:  # the main loop does not ask the teacher then: that must be the very same step
+                bare = step(Round(data, info, None, args.budget, args, 0.0))[3]
+                apart = max(float((bare[k] - moved[k]).abs().max()) for k in ref)
+                print(f"    the same without asking the teacher: weights differ by at most {apart:.1e}")
+                worst = max(worst, apart / 1e-9)
+    mx.set_default_device(mx.gpu)
+    if worst > 1:
+        raise SystemExit("The learning step does not match designs.learn.")
+    print("the learning step matches designs.learn")
 
 
 def main():
@@ -92,7 +179,14 @@ def main():
     p.add_argument("--test-runs", type=int, default=480)
     p.add_argument("--test-first", action="store_true", help="test before the first round even when going on from a save")
     p.add_argument("--minutes", type=float, default=0, help="0: until STOP")
+    p.add_argument("--cache-gb", type=float, default=8, help="the most memory of the graphics chip that MLX keeps to use again (cards_mlx.cap_cache)")
+    p.add_argument("--gather-ms", type=float, default=0, help="wait at most this long for the games answered last to ask again, so more are answered together; 0: off")
+    p.add_argument("--check", action="store_true", help="compare one learning step with PyTorch's on recorded games, then end")
+    p.add_argument("--lessons", type=Path, default=LAB / "runs" / "regent-recorded" / "lessons", help="for --check: a folder with games_*.npz")
     args = p.parse_args()
+    cm.cap_cache(args.cache_gb)
+    if args.check:
+        return check(args)
 
     folder = LAB / "runs" / f"selfplay-cards{args.tag}"
     folder.mkdir(parents=True, exist_ok=True)
@@ -115,7 +209,7 @@ def main():
 
     actor = Actor(args.workers, info)
     brain = MlxBrain(None, info, weights=learner.w)
-    actor.net = brain
+    actor.net, actor.gather = brain, args.gather_ms / 1000
     workers = Workers(args.workers, f"selfplay{args.tag}-", True, actor)
     log = open(folder / "log.jsonl", "a")
     problems, began = {}, time.time()
@@ -160,12 +254,14 @@ def main():
                 raise actor.problem
             data = Data([q[0] for q in parts], info, "cpu")
             guided = args.guide * max(0.0, 1 - spent / 60 / max(1e-6, args.guide_minutes))
-            r = Round(data, info, guide, args.budget, args, guided)
-            loss = 0.0
+            r = Round(data, info, guide if guided > 0 else None, args.budget, args, guided)  # not guided: the teacher is not asked
+            loss, noted = 0.0, np.zeros(6)
             for _ in range(args.epochs):
                 for at in np.array_split(rng.permutation(r.n), max(1, round(r.n / args.minibatch))):
                     loss, _ = learner.step(r.pieces(at), len(at), args.lr * min(1, (step + 1) / 100))
+                    noted += learner.notes
                     step += 1
+            noted = {name: round(float(noted[i] / max(1.0, noted[4 + i % 2])), 4) for i, name in enumerate(NOTES)}
             if not np.isfinite(loss):
                 raise SystemExit("The learning broke down (not a number). Stopped without saving; the last good save is untouched.")
             steady = {k: steady[k] + args.average * (learner.w[k] - steady[k]) for k in steady}
@@ -178,11 +274,13 @@ def main():
                 for k, v in q[2]["problems"].items():
                     problems[k] = problems.get(k, 0) + v
             line = dict(round=rounds, minutes=round(spent / 60, 2), decisions=decisions, play=round(t1 - t0, 1), learn=round(t2 - t1, 1), guided=round(guided, 3),
-                        loss=round(float(loss), 4), batch=round((actor.answered - asked) / max(1, actor.batches - batches), 1), broken=sum(problems.values()), **(score(runs) if len(runs) else {}))
+                        loss=round(float(loss), 4), batch=round((actor.answered - asked) / max(1, actor.batches - batches), 1), broken=sum(problems.values()),
+                        memory_gb=round((mx.get_active_memory() + mx.get_cache_memory()) / 2 ** 30, 1), **noted, **(score(runs) if len(runs) else {}))
             log.write(json.dumps(line) + "\n")
             log.flush()
             print(f"round {rounds}: {decisions:,} decisions, {data.n / (t2 - t0):,.0f}/s (play {line['play']}s, {line['batch']} at once; learn {line['learn']}s), "
-                  f"won {line.get('win', 0):.1%}, floor {line.get('floor', 0):.1f}, guided {guided:.2f}", flush=True)
+                  f"won {line.get('win', 0):.1%}, floor {line.get('floor', 0):.1f}, guided {guided:.2f}, "
+                  f"kl {noted['fight_kl']:.3f}/{noted['run_kl']:.3f}, entropy {noted['fight_entropy']:.2f}/{noted['run_entropy']:.2f}", flush=True)
             if time.time() - last_save > 600:
                 save()
                 last_save = time.time()

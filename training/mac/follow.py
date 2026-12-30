@@ -69,7 +69,9 @@ class Lessons:
         self.each = dict(globals=data.globals.numpy(), returns=data.flat["returns"].numpy(), win_returns=data.flat["win_returns"].numpy().clip(0, 1),
                          weight=np.where(data.fight.numpy(), 1.0, 3.0).astype(np.float32))  # choices between fights are four times rarer, and at least as important
         self.flat = {k: data.flat[k].numpy() for k in SPARSE}
-        self.flat = {k: v.astype(np.int32) if v.dtype == np.int64 else v for k, v in self.flat.items()} | {"wanted": wanted(guide, data)}
+        # guide None: nothing is copied from a teacher (self-play once its guiding has ended), so there is no need to ask it
+        self.flat = {k: v.astype(np.int32) if v.dtype == np.int64 else v for k, v in self.flat.items()}
+        self.flat["wanted"] = wanted(guide, data) if guide is not None else np.zeros(len(self.flat["option_kinds"]), np.float32)
         # Places a decision really fills: during a fight the whole deck is left out (nets.CardByCard).
         deck = np.concatenate([[0], np.cumsum(self.flat["pile_kinds"] == 4)])
         first, count = self.starts[:, 4], self.counts[:, 4]
@@ -131,19 +133,28 @@ def losses(model, w, b, slots):
 class Follower:
     """The learning step of designs.follow: the gradients of all pieces added up, clipped to 1, and a step of AdamW (as torch.optim.AdamW)."""
 
-    def __init__(self, model, weights, m, v, t, betas=(0.9, 0.98), eps=1e-5, decay=0.01, clip=1.0, eval_every=8):
+    def __init__(self, model, weights, m, v, t, betas=(0.9, 0.98), eps=1e-5, decay=0.01, clip=1.0, eval_every=8, rule=None):
+        """rule: what to learn from, as losses above (which it is unless another is given): the loss summed over a piece. It may
+        return a row of numbers with it, which are added up over the step and left in self.notes."""
         self.w, self.m, self.v, self.t, self.betas, self.eval_every = weights, m, v, t, betas, eval_every
+        self.notes = None
         # The weights of the multiplications are turned into the fast format once a step, not once a piece (see cards_mlx.Learner).
         self.cast = [k for k in weights if model.kind != F32 and model.multiplied(k)]
-        slope = mx.value_and_grad(lambda w, b, slots: losses(model, w, b, slots))
+        rule = rule or losses  # fixed here: the step is only built when it first runs
+
+        def both(w, b, slots):
+            out = rule(model, w, b, slots)
+            return out if isinstance(out, tuple) else (out, mx.zeros((1,)))
+
+        slope = mx.value_and_grad(both)
 
         def first(w, b, slots):
-            loss, g = slope(w, b, slots)
-            return loss, {k: x.astype(F32) for k, x in g.items()}
+            (loss, notes), g = slope(w, b, slots)
+            return loss, notes, {k: x.astype(F32) for k, x in g.items()}
 
-        def more(w, b, slots, total, grads):
-            loss, g = slope(w, b, slots)
-            return total + loss, {k: grads[k] + g[k].astype(F32) for k in g}
+        def more(w, b, slots, total, noted, grads):
+            (loss, notes), g = slope(w, b, slots)
+            return total + loss, noted + notes, {k: grads[k] + g[k].astype(F32) for k in g}
 
         def cast(w):
             return {k: (x.astype(model.kind) if k in self.cast else x) for k, x in w.items()}
@@ -167,15 +178,16 @@ class Follower:
     def step(self, pieces, decisions, lr):
         """pieces: (inputs, slots) one after the other. Returns the loss per decision and the gradient norm before clipping."""
         w = self.cast_w(self.w) if self.cast else self.w
-        total = grads = None
+        total = noted = grads = None
         for i, (b, slots) in enumerate(pieces):
-            total, grads = self.first(w, b, slots) if grads is None else self.more(w, b, slots, total, grads)
+            total, noted, grads = self.first(w, b, slots) if grads is None else self.more(w, b, slots, total, noted, grads)
             if i % self.eval_every == self.eval_every - 1:
-                mx.eval(total, grads)  # a few pieces at a time, so memory stays small
+                mx.eval(total, noted, grads)  # a few pieces at a time, so memory stays small
         self.t += 1
         b1, b2 = self.betas
         self.w, self.m, self.v, norm = self.update(self.w, grads, self.m, self.v, mx.array(lr, F32), mx.array(1 / decisions, F32), mx.array(1 - b1 ** self.t, F32), mx.array(1 - b2 ** self.t, F32))
-        mx.eval(self.w, self.m, self.v, total, norm)
+        mx.eval(self.w, self.m, self.v, total, noted, norm)
+        self.notes = np.array(noted)
         return total.item() / decisions, norm.item()
 
 

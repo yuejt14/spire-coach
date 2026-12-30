@@ -11,6 +11,16 @@ from nets import BINS, HIGH, LOW, PILES
 F32, BF16 = mx.float32, mx.bfloat16
 
 
+def cap_cache(gb=8):
+    """MLX keeps the graphics chip's memory it no longer needs, to use it again, and by default up to almost all of the
+    Mac's memory. The many shapes of this model's pieces fill that within the hour (51 GB were measured), the Mac starts to
+    swap, and everything on it slows down. 8 GB cost no speed in a test; 1 GB cost about 4%."""
+    mx.set_cache_limit(int(gb * (1 << 30)))
+
+
+cap_cache()  # for every program that uses this model; selfplay.py --cache-gb sets another
+
+
 def from_torch(net):
     """The weights of a PyTorch model, by name, as 32-bit MLX arrays."""
     return {k: mx.array(v.detach().float().cpu().numpy()) for k, v in net.state_dict().items() if not k.endswith("steps")}

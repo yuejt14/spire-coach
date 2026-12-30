@@ -18,6 +18,7 @@ from cards_mlx import BF16, Cards, from_torch  # noqa: E402
 # Batches are padded up to these sizes, and the places to a multiple of WIDTH_STEP, so the compiled layers are reused.
 SIZES = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256)
 WIDTH_STEP = 16
+PART = 32  # questions a group, about
 
 
 class MlxBrain:
@@ -41,6 +42,12 @@ class MlxBrain:
     @staticmethod
     def padded(n):
         return next((s for s in SIZES if s >= n), n)
+
+    @staticmethod
+    def parts(n):
+        """Into how many groups of similar size n waiting questions are split (actor.py). Each group costs a trip to the
+        graphics chip, and saves the short questions from being padded to the longest."""
+        return max(1, round(n / PART))
 
     def width(self, b):
         """slots_for, worked out on the processor from the numpy batch: no wait for the graphics chip before the model runs."""

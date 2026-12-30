@@ -56,6 +56,7 @@ def leftovers(folder):
 class Actor:
     def __init__(self, slots, info):
         self.name, self.slots = f"sim-{os.getpid()}-{time.time_ns() % 10**9}", slots
+        self.fight_at = info.get("inFightAt")
         self.fields, at = [], HEAD
         for name, group, size, whole in FIELDS:
             size = info[size] if isinstance(size, str) else size
@@ -91,6 +92,9 @@ class Actor:
             self.go = [kernel.CreateEventW(None, False, False, f"{self.name}-go{i}") for i in range(slots)]
         self.net, self.stopping, self.problem = None, False, None
         self.half = True  # bfloat16 on the graphics card, as in training; off for exact checks
+        # On a Mac, with a model that answers in MLX: wait at most this many seconds for the games answered last to ask again,
+        # so that more questions are answered together (see _answer). 0: answer whoever waits, as before.
+        self.gather, self.expect, self.released = 0.0, 0.0, 0.0
         self.batches = self.answered = 0
         self.busy = 0.0
         self.thread = threading.Thread(target=self._serve, daemon=True)
@@ -111,12 +115,14 @@ class Actor:
                         continue
                     os.read(self.ready_fd, 65536)  # every waiting byte: the states say who asks
                     who = np.flatnonzero(self.state.copy())
+                    until = self.released + self.gather
+                    while len(who) < self.expect and time.perf_counter() < until:  # looking again and again: a sleep would be too coarse
+                        who = np.flatnonzero(self.state.copy())
                     barrier()  # the questions were written before their states: read them only after reading the states
                 if len(who):
                     began = time.perf_counter()
-                    self._answer(who)
+                    self.batches += self._answer(who)
                     self.busy += time.perf_counter() - began
-                    self.batches += 1
                     self.answered += len(who)
         except Exception as e:  # noqa: BLE001 - the trainer reports it
             self.problem = e
@@ -159,17 +165,37 @@ class Actor:
             out[name] = masks[group].astype(np.float32)
         return out
 
+    def sizes(self, rows):
+        """The places each question fills in the bigger design (nets.CardByCard): the state, its options, cards, enemies, relics,
+        words and pile cards; in a fight the deck is left out."""
+        counts = self.ints[rows, :8]
+        piles = counts[:, 4]
+        if self.fight_at is not None:
+            where = {name: at for name, _, _, _, at in self.fields}
+            widest = max(1, int(piles.max()))
+            kinds = self.ints[rows, where["pile_kinds"]:where["pile_kinds"] + widest]
+            deck = ((kinds == 4) & (np.arange(widest) < piles[:, None])).sum(1)
+            piles = piles - deck * (self.floats[rows, where["globals"] + self.fight_at] > 0)
+        return 1 + counts[:, [0, 1, 2, 5, 6]].sum(1) + piles
+
     def _answer(self, who):
+        """Answers the waiting questions and lets their games go on. Returns how often the model was called for it."""
         net = self.net
-        if hasattr(net, "answer"):  # a model outside PyTorch: padded to a size it has compiled code for
-            rows = np.concatenate([who, np.full(net.padded(len(who)) - len(who), who[0])])
-            scores, value, win = net.answer(self.batch_numpy(rows))
-            k = len(who)
-            self.floats[who, self.answer:self.answer + scores.shape[1]] = scores[:k]
-            self.floats[who, self.answer + ROOM["options"]] = value[:k]
-            self.floats[who, self.answer + ROOM["options"] + 1] = win[:k]
-            self._release(who)
-            return
+        if hasattr(net, "answer"):  # a model outside PyTorch
+            # Similar sizes together: a batch is as wide as its widest question, so one long question would slow all the short ones.
+            order = who[np.argsort(self.sizes(who), kind="stable")]
+            parts = np.array_split(order, net.parts(len(who)))
+            for part in parts:
+                rows = np.concatenate([part, np.full(net.padded(len(part)) - len(part), part[0])])  # padded to a size it has compiled code for
+                scores, value, win = net.answer(self.batch_numpy(rows))
+                k = len(part)
+                self.floats[part, self.answer:self.answer + scores.shape[1]] = scores[:k]
+                self.floats[part, self.answer + ROOM["options"]] = value[:k]
+                self.floats[part, self.answer + ROOM["options"] + 1] = win[:k]
+                self._release(part)  # these games go on while the longer questions are answered
+            # Most of the games released last will ask again within a millisecond; those released before them may wait already.
+            self.expect, self.released = min(self.slots, np.count_nonzero(self.state) + 0.9 * len(part)), time.perf_counter()
+            return len(parts)
         with torch.no_grad():
             b = self.batch(who)
             with torch.autocast(DEVICE, torch.bfloat16, enabled=self.half):
@@ -178,6 +204,7 @@ class Actor:
         self.floats[who, self.answer:self.answer + scores.shape[1]] = out[:, :-2]
         self.floats[who, self.answer + ROOM["options"]:self.answer + ROOM["options"] + 2] = out[:, -2:]
         self._release(who)
+        return 1
 
     def _release(self, who):
         """The games wait for their answers: let them go on."""
