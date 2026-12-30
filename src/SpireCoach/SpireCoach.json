@@ -3,7 +3,7 @@
   "name": "Spire Coach",
   "author": "SpireCoach",
   "description": "Shows the trained AI's chance next to every option. F3 shows or hides the hints. F4 lets the AI play (solo runs, off until you press it).",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "has_pck": false,
   "has_dll": true,
   "dependencies": [],

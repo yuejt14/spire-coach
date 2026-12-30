@@ -141,7 +141,7 @@ public sealed class Advisor(Net net)
             {
                 var prefs = Field<CardSelectorPrefs>(s, "_prefs");
                 var picked = Field<IEnumerable>(s, "_selectedCards")?.OfType<CardModel>().ToList() ?? [];
-                return Picking(me, state, fighting, Field<IReadOnlyList<CardModel>>(s, "_cards") ?? [], picked, prefs.MinSelect, prefs.MaxSelect);
+                return Picking(me, state, fighting, s is NCombatPileCardSelectScreen ? FromPile(s) : Field<IReadOnlyList<CardModel>>(s, "_cards") ?? [], picked, prefs.MinSelect, prefs.MaxSelect);
             }
             case NChooseABundleSelectionScreen s:
             {
@@ -226,6 +226,18 @@ public sealed class Advisor(Net net)
         var picked = (Field<IEnumerable>(hand, "_selectedCards")?.Cast<object>() ?? []).Select(AsCard).OfType<CardModel>().ToList();
         var cards = mine.Hand.Cards.Where(c => filter == null || filter.DynamicInvoke(c) is true).Concat(picked).Distinct().ToList();
         return FightPicking(me, cards, picked, prefs.MinSelect, prefs.MaxSelect);
+    }
+
+    /// <summary>
+    /// The screen for a draw, discard or exhaust pile has no list of its own: it reads the pile. The order is the one the game uses in
+    /// training (CardSelectCmd.FromCombatPile): the draw pile sorted by rarity and name, so that its real order stays hidden.
+    /// </summary>
+    private static List<CardModel> FromPile(NCardGridSelectionScreen screen)
+    {
+        if (Field<CardPile>(screen, "_pile") is not { } pile) return [];
+        var filter = Field<Func<CardModel, bool>>(screen, "_filter");
+        var cards = pile.Cards.Where(c => filter == null || filter(c));
+        return (pile.Type == PileType.Draw ? cards.OrderBy(c => c.Rarity).ThenBy(c => c.Id) : cards).ToList();
     }
 
     private static Pending? Picking(Player me, RunState state, bool fighting, IReadOnlyList<CardModel> cards, List<CardModel> picked, int min, int max)

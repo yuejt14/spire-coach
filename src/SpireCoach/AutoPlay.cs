@@ -42,7 +42,7 @@ public sealed class AutoPlay(Advisor advisor)
 
     private readonly Dictionary<string, int> _tried = [];
     private string _last = "";
-    private double _sinceStep, _sinceChange;
+    private double _sinceStep, _sinceChange, _idle;
     private string? _seen;
     private int _floor = -1;
     private object? _shopDone;
@@ -62,7 +62,7 @@ public sealed class AutoPlay(Advisor advisor)
         On = true;
         _tried.Clear();
         _next = null;
-        _sinceStep = _sinceChange = 0;
+        _sinceStep = _sinceChange = _idle = 0;
         Status = "AI is playing";
         GD.Print("[SpireCoach] AI play on");
     }
@@ -106,7 +106,17 @@ public sealed class AutoPlay(Advisor advisor)
         if (fighting && !asking && RunManager.Instance.ActionExecutor.CurrentlyRunningAction != null) { _sinceChange = 0; return; }
 
         var (name, act, item) = Choose(state, me, top as Node, fighting, advice);
-        if (act == null) { _seen = null; return; }
+        if (act == null)
+        {
+            _seen = null;
+            // Enemies may take their time, but a screen that waits for the player should not leave the AI silent.
+            _idle = fighting && top == null || NMapScreen.Instance is { IsOpen: true } ? 0 : _idle + passed;
+            if (_idle < 8) return;
+            if (_idle - passed < 8) GD.Print($"[SpireCoach] AI finds nothing to do: {top?.GetType().Name ?? state.CurrentRoom?.GetType().Name}");
+            Status = "AI finds nothing to do here: your turn";
+            return;
+        }
+        _idle = 0;
         name += "|" + Advisor.Snapshot(me);
         if (name != _seen) { _seen = name; _sinceChange = 0; return; } // wait until the screen has settled
         if (_sinceChange < pause / 2 || _sinceStep < (name == _last ? Again : pause)) return;
