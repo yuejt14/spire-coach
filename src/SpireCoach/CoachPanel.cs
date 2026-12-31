@@ -1,5 +1,6 @@
 using Godot;
 using MegaCrit.Sts2.addons.mega_text;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 
 namespace SpireCoach;
 
@@ -24,7 +25,7 @@ public sealed class CoachPanel
     private const int Shown = 4;
     private const float BarWidth = 110;
     private const double Every = 0.2;
-    private const string PlaceFile = "user://spire_coach_panel.txt";
+    private const string PlaceFile = "user://spire_coach_place.txt";
 
     private sealed record Row(PanelContainer Root, StyleBoxFlat Back, Label Rank, Label Text, ColorRect Fill, Label Chance);
 
@@ -44,6 +45,7 @@ public sealed class CoachPanel
     private double _waited, _fontWait, _news;
     private string _said = "";
     private Vector2? _dragFrom;
+    private Vector2? _place; // where the player dragged it: the distance from the right edge, and from the top
     private string? _failed;
     private int _failures;
 
@@ -85,7 +87,8 @@ public sealed class CoachPanel
         _layer.AddChild(_panel);
         tree.Root.AddChild(_layer);
         _panel.CustomMinimumSize = new Vector2(430, 0);
-        _panel.Position = ReadPlace();
+        _place = ReadPlace();
+        Place();
         Show(null);
         tree.Connect(SceneTree.SignalName.ProcessFrame, Callable.From(() => OnFrame(tree)));
     }
@@ -108,6 +111,7 @@ public sealed class CoachPanel
             if (Pressed(PlayKey, ref _playWasDown) && !alt) { _auto?.Toggle(); _waited = Every; }
             FindFont(tree, passed);
             _marks.Follow(passed);
+            Place();
 
             _waited += passed;
             if (_waited < Every) return;
@@ -132,6 +136,7 @@ public sealed class CoachPanel
             _said = _play.Text;
             _panel.Visible = _show || playing || _news > 0 && _said.Length > 0;
             _panel.ResetSize();
+            Place();
             _failed = null;
             _failures = 0;
         }
@@ -264,30 +269,40 @@ public sealed class CoachPanel
             {
                 _dragFrom = null;
                 using var file = Godot.FileAccess.Open(PlaceFile, Godot.FileAccess.ModeFlags.Write);
-                file?.StoreString($"{(int)_panel.Position.X} {(int)_panel.Position.Y}");
+                if (_place is { } place) file?.StoreString($"{(int)place.X} {(int)place.Y}");
             }
             _title.AcceptEvent();
         }
         else if (e is InputEventMouseMotion move && _dragFrom is { } from)
         {
-            _panel.Position = Inside(move.GlobalPosition - from, _panel.GetViewportRect().Size);
+            var at = move.GlobalPosition - from;
+            _place = new Vector2(_panel.GetViewportRect().Size.X - at.X - _panel.Size.X, at.Y);
+            Place();
             _title.AcceptEvent();
         }
     }
 
-    private static Vector2 Inside(Vector2 at, Vector2 screen) => new(Math.Clamp(at.X, 0, Math.Max(0, screen.X - 200)), Math.Clamp(at.Y, 0, Math.Max(0, screen.Y - 60)));
+    /// <summary>Hangs the panel from the right edge, away from the game's own displays on the left. A long text makes it wider to the left.</summary>
+    private void Place()
+    {
+        var screen = _panel.GetViewportRect().Size;
+        // On the map the legend is in that corner, ending 203 below the middle; the panel goes under it.
+        var (right, top) = _place ?? new Vector2(24, NMapScreen.Instance is { IsOpen: true } ? screen.Y / 2 + 212 : 140);
+        var most = (screen - _panel.Size).Max(Vector2.Zero);
+        _panel.Position = new Vector2(most.X - right, top).Clamp(Vector2.Zero, most);
+    }
 
-    private Vector2 ReadPlace()
+    private static Vector2? ReadPlace()
     {
         try
         {
             if (Godot.FileAccess.FileExists(PlaceFile))
             {
                 using var file = Godot.FileAccess.Open(PlaceFile, Godot.FileAccess.ModeFlags.Read);
-                if (file?.GetAsText().Split(' ') is [var x, var y]) return Inside(new Vector2(int.Parse(x), int.Parse(y)), _panel.GetViewportRect().Size);
+                if (file?.GetAsText().Split(' ') is [var x, var y]) return new Vector2(int.Parse(x), int.Parse(y));
             }
         }
         catch (Exception e) { GD.PrintErr($"[SpireCoach] the panel's place could not be read: {e.Message}"); }
-        return new Vector2(24, 140);
+        return null;
     }
 }
