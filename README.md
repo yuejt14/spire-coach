@@ -16,6 +16,11 @@ Needs Windows, an NVIDIA graphics card, the .NET 9 SDK, and Python 3.13 with num
 2. Copy the files in `src\SimHost` to `lab\SimHostRun` and to `lab\SimHostGpu`, and in each run `dotnet build -c Release -p:GameDir=<this folder>\lab\game`.
 3. `start-training.cmd` starts or continues, `stop-training.cmd` stops and saves.
 
+## What a model likes and where it loses
+`training/stats.py` lets a model play 480 numbered Ascension 10 runs and counts them: cards taken and skipped, relics chosen, and the share of fights lost for every boss and elite. It needs a computer with the game.
+- `lab\venv\Scripts\python training\stats.py play NAME --model DIR` plays and shows the counts. `DIR` holds `model.bin`, for example the mod's folder.
+- `lab\venv\Scripts\python training\stats.py show NAME OTHER` puts two models side by side.
+
 ## Helper PCs
 Download the helper from Releases, unpack it, and double-click `start-helper.cmd`. It asks for the address and key that `show-join-info.cmd` shows on the main PC.
 Start the training on the main PC with `--helpers`. `lab\hub.json` holds the port, the key, and whether other PCs may connect (`listen`: `127.0.0.1` = no, `0.0.0.0` = yes); the firewall must let them in too.

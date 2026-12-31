@@ -304,20 +304,23 @@ internal static class Runner
         }
         if (mode == "history")
         {
-            // history <weights file or random> <ascension> <firstSeed> <seconds> <output>: writes run records in the format of the game's own .run files, one per line
+            // history <weights file or random> <ascension> <firstSeed> <seconds> <output> [favourite] [runs=N]: writes run records in the format of the game's own .run files, one per line.
+            // favourite: the model takes its best option, as in the tests and the mod, instead of drawing from its chances. runs: stops after that many. See training/stats.py
             LiveRules.Install();
             MissingScreens.Install();
             LiveRules.KeepFullHistory();
             bool random = args[1] == "random"; // random choices with huge health, to visit as much as possible
-            var net = new Net();
+            var net = new EitherNet();
             if (!random) net.Load(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(File.ReadAllBytes(args[1])));
             File.WriteAllLines(args[5] + ".rarity", ModelDb.AllCards.Select(q => $"{q.Id.Entry} {q.Rarity} {q.Pool.Id.Entry}").Concat(ModelDb.ActsByIndex.SelectMany((acts, at) => acts.SelectMany(q => Fight.InAct(q).Select(e => $"ENCOUNTER:{e.Id.Entry} {e.RoomType} act{at + 1}")))).Distinct());
-            int asc = int.Parse(args[2]), broken = 0, count = 0;
+            bool favourite = args.Contains("favourite");
+            int most = args.FirstOrDefault(a => a.StartsWith("runs=")) is { } limit ? int.Parse(limit[5..]) : int.MaxValue;
+            int asc = int.Parse(args[2]), first = int.Parse(args[3]), broken = 0, count = 0;
             var watch = Stopwatch.StartNew();
             using var file = new StreamWriter(args[5]);
-            for (int seed = int.Parse(args[3]); watch.Elapsed.TotalSeconds < double.Parse(args[4]); seed++)
+            for (int seed = first; seed - first < most && watch.Elapsed.TotalSeconds < double.Parse(args[4]); seed++)
             {
-                IBrain player = random ? new RuleBrain(seed) : new ModelBrain(net, new Random(seed));
+                IBrain player = random ? new RuleBrain(seed) : new ModelBrain(net, favourite ? null : new Random(seed));
                 try
                 {
                     new FullRun(pump, hero, asc, seed)
@@ -331,7 +334,19 @@ internal static class Runner
                                 MapPointHistory = state.MapPointHistory.Select(a => a.ToList()).ToList(),
                             };
                             var text = MegaCrit.Sts2.Core.Saves.JsonSerializationUtility.ToJson(record);
-                            file.WriteLine(System.Text.Json.Nodes.JsonNode.Parse(text)!.ToJsonString());
+                            // What the game's record leaves out here: how the run ended and what the player had then.
+                            var node = System.Text.Json.Nodes.JsonNode.Parse(text)!;
+                            var me = state.Players[0];
+                            var room = state.CurrentRoom;
+                            node["final_deck"] = Names(me.Deck.Cards.Select(c => c.Id.Entry + (c.IsUpgraded ? "+" : "")));
+                            node["final_relics"] = Names(me.Relics.Select(q => q.Id.Entry));
+                            node["last_room"] = room?.ModelId?.Entry;
+                            node["last_type"] = room?.RoomType.ToString();
+                            node["last_act"] = state.CurrentActIndex + 1;
+                            node["at_second_boss"] = state.Map.SecondBossMapPoint != null && state.CurrentMapPoint == state.Map.SecondBossMapPoint;
+                            file.WriteLine(node.ToJsonString());
+                            file.Flush();
+                            static System.Text.Json.Nodes.JsonArray Names(IEnumerable<string> names) => new(names.Select(n => (System.Text.Json.Nodes.JsonNode?)n).ToArray());
                         },
                     }.Play();
                     count++;
