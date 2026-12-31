@@ -3,10 +3,16 @@
     python training/stats.py play coach-0.3.4 --model DIR     DIR holds model.bin, as export_model.py writes it
     python training/stats.py show coach-0.3.4                 shows the counts again
     python training/stats.py show coach-0.3.4 newer           two models side by side; * marks differences that are hardly luck
+    python training/stats.py play try --model DIR --take ASTRAL_PULSE,THE_SMITH
+    python training/stats.py taken try                        does the model win more or less when it has to take these cards?
 
 Every model plays the same numbered runs at Ascension 10 and takes its favourite option, as in the tests and the mod. The runs are
 kept in lab/stats/NAME. 480 runs take about 15 minutes with 10 game copies; --copies sets how many play at once.
 The first use builds a game copy of its own in lab/SimHostStats, so the ones used for training stay as they are.
+
+With --take, a coin decides at every offer of these cards whether the model has to take the card or chooses freely. Both cases
+happen in the same kind of runs, so the difference in wins afterwards is what the card did to this model. A model that never
+learned to play a card may play it badly, so a loss does not prove the card weak.
 
 "Taken" says what the model likes, not what is good: runs that go well also see more cards and relics."""
 import argparse
@@ -19,6 +25,8 @@ import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
 from worker import DOTNET, GAME, LAB, WINDOWS, tie  # noqa: E402
@@ -63,7 +71,8 @@ def play(args):
         share = args.runs // copy_count + (copy < args.runs % copy_count)
         out = folder / f"runs-{copy}.jsonl"
         with open(folder / f"copy-{copy}.log", "w") as log:
-            process = subprocess.Popen([DOTNET, str(dll), "history", str(model), str(args.ascension), str(first), "1e9", str(out), "favourite", f"runs={share}"],
+            process = subprocess.Popen([DOTNET, str(dll), "history", str(model), str(args.ascension), str(first), "1e9", str(out), "favourite", f"runs={share}",
+                                        *([f"take={args.take}", f"share={args.share}"] if args.take else [])],
                                        stdout=log, stderr=subprocess.STDOUT, env=env, **lower)
         tie(process)
         copies.append([process, out, -1, time.time()])
@@ -89,7 +98,7 @@ def play(args):
     done = len(load(args.name))
     about = args.model / "model.json"
     about = json.loads(about.read_text(encoding="utf-8")) if about.exists() else {}
-    (folder / "about.json").write_text(json.dumps(dict(runs=done, ascension=args.ascension, first=args.first, played=time.strftime("%Y-%m-%d %H:%M"),
+    (folder / "about.json").write_text(json.dumps(dict(runs=done, ascension=args.ascension, first=args.first, take=args.take, share=args.share if args.take else None, played=time.strftime("%Y-%m-%d %H:%M"),
                                                        **{k: about.get(k) for k in ("run", "save", "decisions")}), indent=1), encoding="utf-8")
     if done < args.runs:
         print(f"NOTE: only {done} of {args.runs} runs were finished. See {folder / 'copy-*.log'}")
@@ -232,6 +241,50 @@ def show(names, everything=False):
         print(f"\nCards removed most ({c.name}): " + ", ".join(f"{k} {v}" for k, v in c.removed.most_common(6)))
 
 
+def taken(names, draws=2000):
+    """Runs won after the model had to take a card, against runs won after it chose freely, for every named card and all together."""
+    runs = [r for n in names for r in load(n) if "offers" in r]
+    if not runs:
+        raise SystemExit("These runs were played without --take.")
+    offers = [(at, act, card, forced, wanted != card, r["win"]) for at, r in enumerate(runs) for act, _, card, forced, wanted, _ in r["offers"]]
+    run, act, card, forced, other, won = (np.array(x) for x in zip(*offers))
+    # Later offers come only in runs that got that far. Comparing with the same act's average takes that out and leaves less luck.
+    level = np.zeros(len(won))
+    for a in np.unique(act):
+        level[act == a] = won[act == a].mean()
+    rest, dice = won - level, np.random.default_rng(1)
+    # How far luck reaches: the same runs drawn again and again. Whole runs, because the offers in one run share its end.
+    weight = np.array([np.bincount(dice.integers(0, len(runs), len(runs)), minlength=len(runs)) for _ in range(draws)])
+    used = Counter(), Counter()
+    for r in runs:
+        for c, (played, left) in r["used"].items():
+            used[0][c] += played
+            used[1][c] += left
+
+    def line(name, rows):
+        yes, no = np.flatnonzero(rows & forced), np.flatnonzero(rows & ~forced)
+        if len(yes) < 2 or len(no) < 2:
+            return
+        effect = rest[yes].mean() - rest[no].mean()
+        a, b = weight[:, run[yes]], weight[:, run[no]]
+        drawn = a @ rest[yes] / np.maximum(1, a.sum(1)) - b @ rest[no] / np.maximum(1, b.sum(1))
+        low, high = np.percentile(drawn, [2.5, 97.5])
+        cards = [name] if name in used[0] or name in used[1] else [] if name.isupper() else sorted(set(card[rows]))
+        played, left = (sum(u[c] for c in cards) for u in used)
+        print(f"   {name:<24} {len(yes):>5} {len(no):>5}   {won[yes].mean():6.1%} {won[no].mean():6.1%}   {effect * 100:+5.1f} ({low * 100:+5.1f} to {high * 100:+5.1f}) {'*' if low * high > 0 else ' '}"
+              f"   {1 - other[rows].mean():5.1%}   {f'{played / (played + left):.0%} of {played + left}' if played + left else '-'}")
+
+    print(f"{', '.join(names)}: {len(runs)} runs, {np.mean([r['win'] for r in runs]):.1%} won, {len(offers) / len(runs):.1f} offers of the named cards per run")
+    print("Change: percentage points of runs won for each card the model had to take, and where the true change probably lies. *: hardly luck, looked at alone.")
+    print("Played: when it could still play the card and ended the turn or played it, how often it played it.\n")
+    print(f"   {'':<24} {'taken':>5} {'free':>5}   {'won':>6} {'won':>6}   change in points             wanted  played")
+    line("all together", np.ones(len(won), bool))
+    for a in (1, 2, 3):
+        line(f"offered in act {a}", act == a)
+    for c in sorted(set(card), key=lambda c: -(card == c).sum()):
+        line(c, card == c)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="what", required=True)
@@ -242,13 +295,19 @@ def main():
     q.add_argument("--copies", type=int, default=max(1, (os.cpu_count() or 2) * 5 // 8), help="game copies that play at once")
     q.add_argument("--ascension", type=int, default=10)
     q.add_argument("--first", type=int, default=971_000_000, help="the number of the first run")
+    q.add_argument("--take", help="cards the model sometimes has to take when they are offered, such as ASTRAL_PULSE,THE_SMITH")
+    q.add_argument("--share", type=float, default=0.5, help="in what share of the offers it has to")
+    q = sub.add_parser("taken", help="what taking the named cards did (runs played with --take)")
+    q.add_argument("names", nargs="+", help="several are counted together")
     q = sub.add_parser("show", help="show the counts of one model, or of two side by side")
     q.add_argument("names", nargs="+")
     q.add_argument("--all", action="store_true", help="every row instead of the top and bottom ones")
     args = p.parse_args()
     if args.what == "play":
         play(args)
-        show([args.name])
+        taken([args.name]) if args.take else show([args.name])
+    elif args.what == "taken":
+        taken(args.names)
     elif len(args.names) > 2:
         p.error("show takes one or two names")
     else:

@@ -304,8 +304,9 @@ internal static class Runner
         }
         if (mode == "history")
         {
-            // history <weights file or random> <ascension> <firstSeed> <seconds> <output> [favourite] [runs=N]: writes run records in the format of the game's own .run files, one per line.
-            // favourite: the model takes its best option, as in the tests and the mod, instead of drawing from its chances. runs: stops after that many. See training/stats.py
+            // history <weights file or random> <ascension> <firstSeed> <seconds> <output> [favourite] [runs=N] [take=CARD,CARD share=0.5]: writes run records in the format of the game's own .run files, one per line.
+            // favourite: the model takes its best option, as in the tests and the mod, instead of drawing from its chances. runs: stops after that many.
+            // take: the model has to take these cards in that share of the times they are offered (TakingBrain). See training/stats.py
             LiveRules.Install();
             MissingScreens.Install();
             LiveRules.KeepFullHistory();
@@ -315,12 +316,16 @@ internal static class Runner
             File.WriteAllLines(args[5] + ".rarity", ModelDb.AllCards.Select(q => $"{q.Id.Entry} {q.Rarity} {q.Pool.Id.Entry}").Concat(ModelDb.ActsByIndex.SelectMany((acts, at) => acts.SelectMany(q => Fight.InAct(q).Select(e => $"ENCOUNTER:{e.Id.Entry} {e.RoomType} act{at + 1}")))).Distinct());
             bool favourite = args.Contains("favourite");
             int most = args.FirstOrDefault(a => a.StartsWith("runs=")) is { } limit ? int.Parse(limit[5..]) : int.MaxValue;
+            var take = args.FirstOrDefault(a => a.StartsWith("take="))?[5..].Split(',').ToHashSet();
+            double share = args.FirstOrDefault(a => a.StartsWith("share=")) is { } part ? double.Parse(part[6..], System.Globalization.CultureInfo.InvariantCulture) : 0.5;
+            if (take?.FirstOrDefault(c => ModelDb.AllCards.All(q => q.Id.Entry != c)) is { } unknown) { Console.WriteLine($"There is no card called {unknown}."); return 1; }
             int asc = int.Parse(args[2]), first = int.Parse(args[3]), broken = 0, count = 0;
             var watch = Stopwatch.StartNew();
             using var file = new StreamWriter(args[5]);
             for (int seed = first; seed - first < most && watch.Elapsed.TotalSeconds < double.Parse(args[4]); seed++)
             {
-                IBrain player = random ? new RuleBrain(seed) : new ModelBrain(net, favourite ? null : new Random(seed));
+                var dice = favourite ? null : new Random(seed);
+                IBrain player = random ? new RuleBrain(seed) : take == null ? new ModelBrain(net, dice) : new TakingBrain(net, dice, take, share, seed);
                 try
                 {
                     new FullRun(pump, hero, asc, seed)
@@ -344,6 +349,7 @@ internal static class Runner
                             node["last_type"] = room?.RoomType.ToString();
                             node["last_act"] = state.CurrentActIndex + 1;
                             node["at_second_boss"] = state.Map.SecondBossMapPoint != null && state.CurrentMapPoint == state.Map.SecondBossMapPoint;
+                            if (player is TakingBrain taking) (node["offers"], node["used"]) = (taking.Offers, taking.Used);
                             file.WriteLine(node.ToJsonString());
                             file.Flush();
                             static System.Text.Json.Nodes.JsonArray Names(IEnumerable<string> names) => new(names.Select(n => (System.Text.Json.Nodes.JsonNode?)n).ToArray());

@@ -20,6 +20,7 @@ Needs Windows, an NVIDIA graphics card, the .NET 9 SDK, and Python 3.13 with num
 `training/stats.py` lets a model play 480 numbered Ascension 10 runs and counts them: cards taken and skipped, relics chosen, and the share of fights lost for every boss and elite. It needs a computer with the game.
 - `lab\venv\Scripts\python training\stats.py play NAME --model DIR` plays and shows the counts. `DIR` holds `model.bin`, for example the mod's folder.
 - `lab\venv\Scripts\python training\stats.py show NAME OTHER` puts two models side by side.
+- `... stats.py play NAME --model DIR --take CARD,CARD` makes the model take these cards in half of the times they are offered, and shows whether it then wins more or less.
 
 ## Helper PCs
 Download the helper from Releases, unpack it, and double-click `start-helper.cmd`. It asks for the address and key that `show-join-info.cmd` shows on the main PC.
