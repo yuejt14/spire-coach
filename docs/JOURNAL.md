@@ -67,6 +67,13 @@ Yardstick: SpireNet Regent                     93.4% (1,000 runs)     goal: 99%,
   Learned: practice wins and between-fight randomness are the early warning signs.
 - The laptop's graphics card (64 game copies) plays for the bigger design via `--helpers`; ~2,800-3,000 decisions/s.
 
+### 2026-12-30 afternoon: the laptop's helper crashed after 6 minutes, fixed
+- With 64 game copies, a counter of waiting questions grew until it reached its limit, and the helper stopped. Windows
+  only; fixed in `training/actor.py`, game build unchanged (owner's OK).
+- Evidence: 20 minutes and 2.46 million questions without an error, then about 25 hours of real play for ppo2 at about
+  3,000 decisions/s.
+- 64 copies stay the setting: 96 did not fit in the laptop's 32 GB of memory (stopped at 86, with 2.8 GB free).
+
 ### 2026-12-30 18:05 to 12-31 19:17: ppo2, with a pull towards the start model
 - Settings: lr 3e-5, 1 epoch, a lasting small pull (0.1) towards the 60.8% start model. Research behind the pull:
   kickstarting, AlphaStar's pull towards its supervised model, SPIRE.
