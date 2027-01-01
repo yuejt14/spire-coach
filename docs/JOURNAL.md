@@ -103,8 +103,12 @@ Yardstick: SpireNet Regent                     93.4% (1,000 runs)     goal: 99%,
 - Possible weak spot: AEONGLASS lost 19.9% for ppo3 against 11.3% for coach-0.3.4 (different runs, ~2.8 standard errors).
 - ppo3's taste drifted without the pull (more BEGONE, CRUSH_UNDER; less ORBIT, COMET) without gaining strength.
 - Conclusion so far: the room is in **how the two final boss fights are played and prepared for**.
-- Next on the desktop (short trials done, long run waits for the owner): an experiment with less resting in practice
-  (`--no-heal`), and 64 game copies per computer (play ~1.8x faster).
+- Short trials on the desktop (f28ff52) all worked: less resting in practice (`--no-heal`) and 64 game copies per computer
+  (play ~1.8x faster).
+- ~12:00, owner's yes on the desktop: two long trainings side by side from the same starting model, `design-cards-control`
+  and `design-cards-rest50` (healing withheld at half the rest sites in practice). Opening tests (480 runs) 63.7% and 66.0%:
+  chance, not an effect. The graphics card serves rest50 about twice as fast (54 s of play a round against 119 s), so
+  compare them at equal decisions, not equal hours. Result pending.
 
 ## Lessons about method
 - One 480-run test is ±4.3 points. Judge by the mean of several tests, a pooled range, or a paired test on the same runs.
