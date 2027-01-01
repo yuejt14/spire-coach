@@ -21,6 +21,7 @@ Needs Windows, an NVIDIA graphics card, the .NET 9 SDK, and Python 3.13 with num
 - `lab\venv\Scripts\python training\stats.py play NAME --model DIR` plays and shows the counts. `DIR` holds `model.bin`, for example the mod's folder.
 - `lab\venv\Scripts\python training\stats.py show NAME OTHER` puts two models side by side.
 - `... stats.py play NAME --model DIR --take CARD,CARD` makes the model take these cards in half of the times they are offered, and shows whether it then wins more or less.
+- `... stats.py play NAME --model DIR --no-rest 0-100` rules out healing at half of the rest sites where the model could also do something else (upgrade a card, or what a relic adds), and shows whether it then wins more or less, by act and by its health. `stats.py norest NAME` shows that again. The model plays as it learned to, so this does not show what a model trained to heal less would do.
 - `... stats.py last NAME` looks at the run's last fight, the second of act 3's two bosses: health on arrival, potions used on the way, deck and relics, for the fights won and the fights lost.
 - `... stats.py first NAME` looks at the boss before it, where the health for the last fight is kept or lost: health lost by boss, by the fight's length, by the health before it and by what the deck holds.
 

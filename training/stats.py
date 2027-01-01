@@ -5,6 +5,8 @@
     python training/stats.py show coach-0.3.4 newer           two models side by side; * marks differences that are hardly luck
     python training/stats.py play try --model DIR --take ASTRAL_PULSE,THE_SMITH
     python training/stats.py taken try                        does the model win more or less when it has to take these cards?
+    python training/stats.py play try --model DIR --no-rest 0-100
+    python training/stats.py norest try                       does the model win more or less when it must not heal at a rest site?
     python training/stats.py last coach-0.3.4                 the run's last fight: what sets the won ones apart from the lost ones
     python training/stats.py first coach-0.3.4                the boss before it, where the health for the last fight is kept or lost
 
@@ -15,6 +17,11 @@ The first use builds a game copy of its own in lab/SimHostStats, so the ones use
 With --take, a coin decides at every offer of these cards whether the model has to take the card or chooses freely. Both cases
 happen in the same kind of runs, so the difference in wins afterwards is what the card did to this model. A model that never
 learned to play a card may play it badly, so a loss does not prove the card weak.
+
+With --no-rest, a coin decides at every rest site where the model could heal or do something else (upgrade a card, or what a relic
+adds there), and where its health is in the named range (per cent of the most), whether it must not heal or chooses freely.
+When it must not heal, it takes the other option it likes best. The model plays as it learned to, with healing to count on,
+so a loss here does not prove that a model trained to heal less would be weaker.
 
 "Taken" says what the model likes, not what is good: runs that go well also see more cards and relics."""
 import argparse
@@ -74,7 +81,8 @@ def play(args):
         out = folder / f"runs-{copy}.jsonl"
         with open(folder / f"copy-{copy}.log", "w") as log:
             process = subprocess.Popen([DOTNET, str(dll), "history", str(model), str(args.ascension), str(first), "1e9", str(out), "favourite", f"runs={share}",
-                                        *([f"take={args.take}", f"share={args.share}"] if args.take else [])],
+                                        *([f"take={args.take}", f"share={args.share}"] if args.take else []),
+                                        *([f"norest={args.no_rest[0] / 100}-{args.no_rest[1] / 100}", f"share={args.share}"] if args.no_rest else [])],
                                        stdout=log, stderr=subprocess.STDOUT, env=env, **lower)
         tie(process)
         copies.append([process, out, -1, time.time()])
@@ -100,7 +108,7 @@ def play(args):
     done = len(load(args.name))
     about = args.model / "model.json"
     about = json.loads(about.read_text(encoding="utf-8")) if about.exists() else {}
-    (folder / "about.json").write_text(json.dumps(dict(runs=done, ascension=args.ascension, first=args.first, take=args.take, share=args.share if args.take else None, played=time.strftime("%Y-%m-%d %H:%M"),
+    (folder / "about.json").write_text(json.dumps(dict(runs=done, ascension=args.ascension, first=args.first, take=args.take, no_rest=args.no_rest, share=args.share if args.take or args.no_rest else None, played=time.strftime("%Y-%m-%d %H:%M"),
                                                        **{k: about.get(k) for k in ("run", "save", "decisions")}), indent=1), encoding="utf-8")
     if done < args.runs:
         print(f"NOTE: only {done} of {args.runs} runs were finished. See {folder / 'copy-*.log'}")
@@ -214,6 +222,8 @@ TABLES = [("Overall", 1, None, 0, False), ("Where lost runs end", 1, None, 0, Fa
 def show(names, everything=False):
     all_counts = [Counts(n) for n in names]
     a, b = all_counts[0], all_counts[-1]
+    if any("offers" in r or "rests" in r for n in names for r in load(n)):
+        print("NOTE: some of these runs were played with --take or --no-rest, which make the model choose what it would not.")
     print(", ".join(f"{c.name}: {c.runs} runs, {c.late} reached act 3 with {c.deck:.0f} cards on average" for c in all_counts))
     print("In brackets: where the true share probably lies." + (" *: hardly luck (that large by chance in about 1 of 400 rows)." if a is not b else ""))
     for title, fewest, top, bottom, own in TABLES:
@@ -310,8 +320,8 @@ def last(names):
         raise SystemExit(f"{len(rows)} of {len(runs)} runs reached the last fight, {len(won)} won it: too few to compare.")
     print(f"{', '.join(names)}: {len(runs)} runs, {np.mean([r['win'] for r in runs]):.1%} won. {len(rows)} reached the last fight, the second boss of act 3, and won it in {share([len(rows), len(won)]).strip()}.")
     print(f"With every last fight won, {len(rows) / len(runs):.1%} of the runs would be won.")
-    if any("offers" in r for r in runs):
-        print("NOTE: some of these runs were played with --take, which makes the model take cards it would not choose.")
+    if any("offers" in r or "rests" in r for r in runs):
+        print("NOTE: some of these runs were played with --take or --no-rest, which make the model choose what it would not.")
     print("In brackets: where the true share probably lies. *: hardly luck (more than three standard errors apart, with at least ten fights won and ten lost).")
     print(f"\n## On arrival at the last fight\n   {'average':<38} {'won':>7} {'lost':>7}")
     for key in [k for k in rows[0] if k not in ("won", "first", "second", "owned")]:
@@ -336,6 +346,60 @@ def last(names):
         print(f"   {thing:<34} with it {share(a)} of {a[0]:<4}  without {share(b)} of {b[0]}")
     if not found:
         print("   none")
+
+
+def norest(names, draws=2000):
+    """Runs won after the model was not allowed to heal at a rest site, against runs won after it chose freely there."""
+    runs = [r for n in names for r in load(n) if "rests" in r]
+    if not runs:
+        raise SystemExit("These runs were played without --no-rest.")
+    rests, twice = [], 0
+    for at, r in enumerate(runs):
+        done = [p["player_stats"][0].get("rest_site_choices") or [] for act in r["map_point_history"] for p in act]  # by floor, from 1
+        for act, floor, health, forced, wanted, took, other, _ in r["rests"]:
+            # With a relic that allows two choices at a rest site, the model heals after all: the coin decides nothing there.
+            if floor <= len(done) and done[floor - 1] == [took]:
+                rests.append((at, act, round(health * 1000), forced, wanted, took, other, r["win"]))
+            else:
+                twice += 1
+    if not rests:
+        raise SystemExit("No rest site in these runs had the model's health in the named range.")
+    run, act, health, forced, wanted, took, other, won = (np.array(x) for x in zip(*rests))
+    # Later rest sites come only in runs that got that far. Comparing with the same act's average takes that out and leaves less luck.
+    level = np.zeros(len(won))
+    for a in np.unique(act):
+        level[act == a] = won[act == a].mean()
+    above, dice = won - level, np.random.default_rng(1)
+    # How far luck reaches: the same runs drawn again and again. Whole runs, because the rest sites of one run share its end.
+    weight = np.array([np.bincount(dice.integers(0, len(runs), len(runs)), minlength=len(runs)) for _ in range(draws)])
+
+    def line(name, rows):
+        yes, no = np.flatnonzero(rows & forced), np.flatnonzero(rows & ~forced)
+        if len(yes) < 2 or len(no) < 2:
+            return
+        effect = above[yes].mean() - above[no].mean()
+        a, b = weight[:, run[yes]], weight[:, run[no]]
+        drawn = a @ above[yes] / np.maximum(1, a.sum(1)) - b @ above[no] / np.maximum(1, b.sum(1))
+        low, high = np.percentile(drawn, [2.5, 97.5])
+        print(f"   {name:<40} {len(yes):>8} {len(no):>6}   {won[yes].mean():6.1%} {won[no].mean():6.1%}   {effect * 100:+5.1f} ({low * 100:+5.1f} to {high * 100:+5.1f}) {'*' if low * high > 0 else ' '}")
+
+    heal = wanted == "HEAL"
+    print(f"{', '.join(names)}: {len(runs)} runs, {np.mean([r['win'] for r in runs]):.1%} won, {len(rests) / len(runs):.1f} rest sites with a coin per run; the model wanted to heal at {heal.mean():.1%} of them")
+    print(f"Left out: {twice} rest sites where a relic allowed a second choice. Instead of healing it took: " + (", ".join(f"{k} {v}" for k, v in Counter(took[forced & heal]).most_common()) or "-"))
+    print("Change: percentage points of runs won for each rest site where the model must not heal, and where the true change probably lies. *: hardly luck, looked at alone.")
+    print("Half of all these rest sites went without healing, so this is what one more of them does in such runs, not what never healing would do.")
+    print("The model plays as it learned to, with healing to count on: a model trained to heal less could fare better than this shows.")
+    print("Where the model did not want to heal anyway, the coin changes nothing, so that row should show no change: it is a check on the method.\n")
+    print(f"   {'':<40} {'no heal':>8} {'free':>6}   {'won':>6} {'won':>6}   change in points")
+    line("all together", np.ones(len(won), bool))
+    line("where it wanted to heal", heal)
+    line("where it wanted something else", ~heal)
+    for a in (1, 2, 3):
+        line(f"wanted to heal, act {a}", heal & (act == a))
+    for lo in range(0, 101, 10):
+        line(f"wanted to heal, health {lo}{f' to {lo + 9}' if lo < 100 else ''}%", heal & (health // 100 == lo // 10))
+    for what in sorted(set(other[heal])):
+        line(f"wanted to heal, next best {what}", heal & (other == what))
 
 
 def band(value, edges):
@@ -375,8 +439,8 @@ def first(names):
     print(f"{', '.join(names)}: {len(runs)} runs. {len(rows)} reached the first of act 3's two bosses: {len(dead)} died in that fight, "
           f"{len(low)} came out of it with under 50 health, {len(well)} with 50 or more.")
     print(f"The last fight was then won by {share([len(low), sum(x['won'] for x in low)]).strip()} of those under 50, and by {share([len(well), sum(x['won'] for x in well)]).strip()} of those with 50 or more.")
-    if any("offers" in r for r in runs):
-        print("NOTE: some of these runs were played with --take, which makes the model take cards it would not choose.")
+    if any("offers" in r or "rests" in r for r in runs):
+        print("NOTE: some of these runs were played with --take or --no-rest, which make the model choose what it would not.")
     print("Health lost: from the start of the fight to its end, healing in the fight counted in; all of it for a run that died there.")
     print("Hurt: died in this fight or left it with under 50 health. In brackets: where the true share probably lies. Turns: of the fights survived.")
 
@@ -418,8 +482,11 @@ def main():
     q.add_argument("--ascension", type=int, default=10)
     q.add_argument("--first", type=int, default=971_000_000, help="the number of the first run")
     q.add_argument("--take", help="cards the model sometimes has to take when they are offered, such as ASTRAL_PULSE,THE_SMITH")
-    q.add_argument("--share", type=float, default=0.5, help="in what share of the offers it has to")
+    q.add_argument("--share", type=float, default=0.5, help="in what share of the offers, or of the rest sites, the coin decides against the model")
+    q.add_argument("--no-rest", type=lambda x: tuple(int(v) for v in x.split("-")), help="health range, in per cent of the most, in which the model sometimes must not heal at a rest site, such as 0-100")
     q = sub.add_parser("taken", help="what taking the named cards did (runs played with --take)")
+    q.add_argument("names", nargs="+", help="several are counted together")
+    q = sub.add_parser("norest", help="what not being allowed to heal at a rest site did (runs played with --no-rest)")
     q.add_argument("names", nargs="+", help="several are counted together")
     q = sub.add_parser("last", help="the run's last fight: what sets the won ones apart from the lost ones")
     q.add_argument("names", nargs="+", help="several are counted together")
@@ -430,10 +497,14 @@ def main():
     q.add_argument("--all", action="store_true", help="every row instead of the top and bottom ones")
     args = p.parse_args()
     if args.what == "play":
+        if args.no_rest and (args.take or len(args.no_rest) != 2 or not 0 <= args.no_rest[0] < args.no_rest[1] <= 100):
+            p.error("--no-rest takes a range in per cent such as 0-100, and not together with --take")
         play(args)
-        taken([args.name]) if args.take else show([args.name])
+        taken([args.name]) if args.take else norest([args.name]) if args.no_rest else show([args.name])
     elif args.what == "taken":
         taken(args.names)
+    elif args.what == "norest":
+        norest(args.names)
     elif args.what == "last":
         last(args.names)
     elif args.what == "first":
