@@ -6,6 +6,7 @@
     python training/stats.py play try --model DIR --take ASTRAL_PULSE,THE_SMITH
     python training/stats.py taken try                        does the model win more or less when it has to take these cards?
     python training/stats.py last coach-0.3.4                 the run's last fight: what sets the won ones apart from the lost ones
+    python training/stats.py first coach-0.3.4                the boss before it, where the health for the last fight is kept or lost
 
 Every model plays the same numbered runs at Ascension 10 and takes its favourite option, as in the tests and the mod. The runs are
 kept in lab/stats/NAME. 480 runs take about 15 minutes with 10 game copies; --copies sets how many play at once.
@@ -297,7 +298,7 @@ def last(names):
         before, first, _ = (p["player_stats"][0] for p in act3[-3:])
         deck, earlier = r["final_deck"], [p["player_stats"][0] for act in r["map_point_history"] for p in act][:-2]
         rows.append({"won": r["win"], "first": short(act3[-2]["rooms"][-1]["model_id"]).removesuffix("_BOSS"), "second": short(act3[-1]["rooms"][-1]["model_id"]).removesuffix("_BOSS"),
-                     "health before the first boss": before["current_hp"], "health lost in the first boss fight": first["damage_taken"], "health on arrival": first["current_hp"],
+                     "health before the first boss": before["current_hp"], "health lost in the first boss fight": before["current_hp"] - first["current_hp"], "health on arrival": first["current_hp"],
                      "most health": first["max_hp"], "potions used in the first boss fight": len(first.get("potion_used") or []),
                      "potions used before the two bosses": sum(len(p.get("potion_used") or []) for p in earlier), "cards in the deck": len(deck),
                      "upgraded cards": sum(c.endswith("+") for c in deck), "starter Strikes and Defends": sum(c.rstrip("+").startswith(("STRIKE_", "DEFEND_")) for c in deck),
@@ -337,6 +338,75 @@ def last(names):
         print("   none")
 
 
+def band(value, edges):
+    """'  0 to 19', ' 20 to 34', ... ' 65 or more': the numbers are right-aligned so that the labels sort by size."""
+    low = max(e for e in edges if e <= value)
+    above = [e for e in edges if e > low]
+    return f"{low:>3} to {above[0] - 1}" if above else f"{low:>3} or more"
+
+
+def first(names):
+    """The first of act 3's two bosses. The health left after it decides the last fight, so: which fights cost the most health,
+    by boss, by the fight's length, by the health before it and by what the deck holds."""
+    runs, rows = [], []
+    for n in names:
+        part = load(n)
+        if any(r.get("at_second_boss") for r in part):
+            runs += part
+        else:
+            print(f"NOTE: {n} is left out: none of its runs came to a second boss in act 3.")
+    if not runs:
+        raise SystemExit("None of these runs came to a second boss in act 3: they were played at an ascension without one, or none got that far.")
+    for r in runs:
+        act3 = r["map_point_history"][2] if len(r["map_point_history"]) > 2 else []
+        # The fight is the last point but one if the run went on to the second boss, and the last point if the run ended in it.
+        at = len(act3) - 2 if r.get("at_second_boss") else len(act3) - 1 if (r["last_act"], r["last_type"], r["win"]) == (3, "Boss", False) else 0
+        if at < 1 or act3[at]["map_point_type"] != "boss":
+            continue
+        before, me, deck, died = act3[at - 1]["player_stats"][0], act3[at]["player_stats"][0], r["final_deck"], not r.get("at_second_boss")
+        left = 0 if died else me["current_hp"]
+        rows.append({"boss": short(act3[at]["rooms"][-1]["model_id"]).removesuffix("_BOSS"), "died": died, "lost": before["current_hp"] - left, "turns": act3[at]["rooms"][-1].get("turns_taken", 0),
+                     "before": before["current_hp"], "left": left, "won": r["win"], "cards": len(deck), "upgraded": sum(c.endswith("+") for c in deck),
+                     "starters": sum(c.rstrip("+").startswith(("STRIKE_", "DEFEND_")) for c in deck), "relics": len(r["final_relics"]),
+                     "owned": {"card " + c.rstrip("+") for c in deck} | {"relic " + x for x in r["final_relics"]}})
+    for x in rows:
+        x["hurt"] = x["died"] or x["left"] < 50
+    dead, low, well = [x for x in rows if x["died"]], [x for x in rows if not x["died"] and x["hurt"]], [x for x in rows if not x["hurt"]]
+    print(f"{', '.join(names)}: {len(runs)} runs. {len(rows)} reached the first of act 3's two bosses: {len(dead)} died in that fight, "
+          f"{len(low)} came out of it with under 50 health, {len(well)} with 50 or more.")
+    print(f"The last fight was then won by {share([len(low), sum(x['won'] for x in low)]).strip()} of those under 50, and by {share([len(well), sum(x['won'] for x in well)]).strip()} of those with 50 or more.")
+    if any("offers" in r for r in runs):
+        print("NOTE: some of these runs were played with --take, which makes the model take cards it would not choose.")
+    print("Health lost: from the start of the fight to its end, healing in the fight counted in; all of it for a run that died there.")
+    print("Hurt: died in this fight or left it with under 50 health. In brackets: where the true share probably lies. Turns: of the fights survived.")
+
+    def table(title, group):
+        print(f"\n## {title}\n   {'':<22} {'fights':>6} {'health lost':>12} {'turns':>6}   hurt")
+        for k in sorted({group(x) for x in rows} - {None}):
+            part = [x for x in rows if group(x) == k]
+            turns = [x["turns"] for x in part if not x["died"]]
+            print(f"   {k:<22} {len(part):>6} {np.mean([x['lost'] for x in part]):>12.1f} {f'{np.mean(turns):.1f}' if turns else '-':>6}   {share([len(part), sum(x['hurt'] for x in part)])}")
+
+    table("By boss", lambda x: x["boss"])
+    table("By how many turns the fight took (fights survived)", lambda x: None if x["died"] else band(x["turns"], (0, 7, 9, 11, 13, 16)))
+    table("By health before the fight", lambda x: band(x["before"], (0, 50, 65, 80, 95)))
+    table("By cards in the deck", lambda x: band(x["cards"], (0, 25, 29, 33, 37)))
+    table("By upgraded cards", lambda x: band(x["upgraded"], (0, 6, 9, 12, 15)))
+    table("By starter Strikes and Defends left", lambda x: band(x["starters"], (0, 3, 5, 7)))
+    table("By relics", lambda x: band(x["relics"], (0, 14, 17, 20, 23)))
+    print("\n## Cards and relics whose owners lose more or less health in this fight than the others (at least 30 fights each way, more than three standard errors apart)")
+    print("   What goes together, not what causes what.")
+    found = []
+    for thing in sorted({t for x in rows for t in x["owned"]}):
+        a, b = (np.array([x["lost"] for x in rows if (thing in x["owned"]) == owns], float) for owns in (True, False))
+        if min(len(a), len(b)) >= 30 and abs(a.mean() - b.mean()) > 3 * math.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b)) > 0:
+            found.append((a.mean() - b.mean(), thing, a, b))
+    for _, thing, a, b in sorted(found):
+        print(f"   {thing:<34} with it {a.mean():5.1f} health lost in {len(a):<4}  without {b.mean():5.1f} in {len(b)}")
+    if not found:
+        print("   none")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="what", required=True)
@@ -353,6 +423,8 @@ def main():
     q.add_argument("names", nargs="+", help="several are counted together")
     q = sub.add_parser("last", help="the run's last fight: what sets the won ones apart from the lost ones")
     q.add_argument("names", nargs="+", help="several are counted together")
+    q = sub.add_parser("first", help="the boss before the last fight: which fights cost the most health")
+    q.add_argument("names", nargs="+", help="several are counted together")
     q = sub.add_parser("show", help="show the counts of one model, or of two side by side")
     q.add_argument("names", nargs="+")
     q.add_argument("--all", action="store_true", help="every row instead of the top and bottom ones")
@@ -364,6 +436,8 @@ def main():
         taken(args.names)
     elif args.what == "last":
         last(args.names)
+    elif args.what == "first":
+        first(args.names)
     elif len(args.names) > 2:
         p.error("show takes one or two names")
     else:

@@ -22,6 +22,7 @@ Needs Windows, an NVIDIA graphics card, the .NET 9 SDK, and Python 3.13 with num
 - `lab\venv\Scripts\python training\stats.py show NAME OTHER` puts two models side by side.
 - `... stats.py play NAME --model DIR --take CARD,CARD` makes the model take these cards in half of the times they are offered, and shows whether it then wins more or less.
 - `... stats.py last NAME` looks at the run's last fight, the second of act 3's two bosses: health on arrival, potions used on the way, deck and relics, for the fights won and the fights lost.
+- `... stats.py first NAME` looks at the boss before it, where the health for the last fight is kept or lost: health lost by boss, by the fight's length, by the health before it and by what the deck holds.
 
 ## What a training's model tends to choose, hour by hour
 `training/mac/selfplay.py` asks the tested model for its chances on a round of its practice games every ten minutes and writes the sums once an hour into the run's `habits.jsonl`. `lab/venv/bin/python training/habits.py RUN` shows the last six hours next to the run's first six: how random the choices are for every kind of decision, and for cards, shop items, relics, rest sites, paths and events the chance to take each when it is offered. Alarms come first: a kind of decision that became much more or less random, and anything offered often that the model all but never takes.
