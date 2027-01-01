@@ -13,6 +13,14 @@ Runs until a file STOP in lab/runs/selfplay-cards; saves every 10 minutes (as Py
 from the save; tests at Ascension 10 every hour with the averaged model, on the same 480 runs as train.py, and keeps the
 best-scoring save as best.pt (its "steady" model is the one tested; best.json says how well it did).
 For the first --guide-minutes it is also pulled towards the teacher's choices, less and less (as designs.py train).
+A new training takes the averaged model of its --start file if it has one: that is the one its tests played.
+
+log.jsonl has one line a round. win, floor and so on count every practice run that ended, one in five of them below
+Ascension 10; a10_win, a10_floor and a10_runs count those at Ascension 10 alone. fight_fit and run_fit say how much of what
+the runs brought the model had expected (1: all of it). fight_kl and run_kl compare with the chances the games were played
+with, so with helpers they mostly show how old the helpers' games are. habits.jsonl has one line an hour: what the tested
+model would choose in the practice games (training/habits.py shows it). tests.jsonl also has, under "slow", the same test
+runs played by a second, slower average of the model (--average-slow); best.pt goes by the first.
 
     python training/mac/selfplay.py --teacher FILE --guide-with start --guide 0.1 --guide-least 0.1
                                                                pulled, lastingly, towards the choices of the model it started
@@ -37,9 +45,10 @@ import cards_mlx as cm  # noqa: E402
 from actor import Actor  # noqa: E402
 from brain_mlx import MlxBrain  # noqa: E402
 from follow import Follower, Lessons, from_save, shell, teacher, to_save  # noqa: E402
+from habits import Tally  # noqa: E402
 from hub import Hub, fingerprint  # noqa: E402
 from regroup import COUNT_STEP, LENGTH_STEP, up  # noqa: E402
-from train import Data, score, show  # noqa: E402
+from train import COL, VOCABULARY, Data, score, show  # noqa: E402
 from worker import LAB, Workers  # noqa: E402
 
 
@@ -57,7 +66,9 @@ class Round(Lessons):
                           keep_open=np.where(fight, args.entropy_fight, args.entropy_run).astype(np.float32), guided=np.full(data.n, guided, np.float32))
 
 
-NOTES = ("fight_kl", "run_kl", "fight_entropy", "run_entropy")  # as designs.learn reports them; each averaged over its decisions
+NOTES = ("fight_kl", "run_kl", "fight_entropy", "run_entropy")  # as designs.learn reports them; each averaged over its decisions.
+# The kl is taken before a minibatch's own step, against the chances its games were played with: a helper's games are a round
+# or two old, so with helpers it shows their age more than this round's learning.
 
 
 def losses(model, w, b, slots):
@@ -93,6 +104,16 @@ def chances(model, w, lessons):
         spots = lessons.starts[rows, 5:6] + np.arange(mask.shape[1])
         out[spots[mask]] = logs[mask]
         start += count
+    return out
+
+
+def fit(data):
+    """How much of what the runs brought the model had expected, for fight moves and for the choices between fights: 1 minus
+    the spread of what was left unexplained (the advantages) over the spread of the returns."""
+    out, fight = {}, data.fight.numpy()
+    for name, group in (("fight_fit", fight), ("run_fit", ~fight)):
+        if group.sum() > 1:
+            out[name] = round(float(1 - data.flat["advantages"].numpy()[group].var() / max(1e-9, data.flat["returns"].numpy()[group].var())), 3)
     return out
 
 
@@ -201,6 +222,7 @@ def main():
     p.add_argument("--entropy-fight", type=float, default=0.006)
     p.add_argument("--entropy-run", type=float, default=0.03)
     p.add_argument("--average", type=float, default=0.05)
+    p.add_argument("--average-slow", type=float, default=0.005, help="a second, slower average of the model, tested beside the first to see which plays better; 0: none")
     p.add_argument("--guide", type=float, default=0.5)
     p.add_argument("--guide-minutes", type=float, default=60)
     p.add_argument("--guide-least", type=float, default=0, help="the guiding never falls below this: a small lasting pull keeps what the model already does well")
@@ -230,10 +252,14 @@ def main():
     step = decisions = rounds = 0
     spent = 0.0
     old = torch.load(saved if saved.exists() else args.start, map_location="cpu", weights_only=True)
-    net.load_state_dict(old["net"])
+    if different := [k for k in VOCABULARY if old["info"][k] != info[k]]:
+        raise SystemExit(f"{saved if saved.exists() else args.start} was made for other lists than the teacher's ({', '.join(different)}).")
+    # Going on: the newest weights. A new training: the start file's averaged ones if it has them, which its tests played.
+    net.load_state_dict(old["net"] if saved.exists() else old.get("steady", old["net"]))
     if saved.exists():
         opt.load_state_dict(old["opt"])
         step, decisions, spent, rounds = old["step"], old["decisions"], old["seconds"], old.get("rounds", 0)
+    came = rounds  # so that the practice runs after a start are not those after the last one
     anchor, kept = None, folder / "anchor.pt"
     if args.guide_with != "start" and saved.exists() and kept.exists():
         raise SystemExit(f"This training is pulled towards the model it started from ({kept}): go on with --guide-with start.")
@@ -250,13 +276,19 @@ def main():
     steady = {k: v for k, v in learner.w.items()}
     if saved.exists() and "steady" in old:
         steady = {k: mx.array(v.float().numpy()) for k, v in old["steady"].items()}
+    slow = {k: mx.array(v.float().numpy()) for k, v in old["slow"].items()} if saved.exists() and "slow" in old else dict(steady)
     print(f"self-play in MLX: {decisions:,} decisions so far; started from {saved if saved.exists() else args.start}", flush=True)
 
     actor = Actor(args.workers, info)
     brain = MlxBrain(None, info, weights=learner.w)
     actor.net, actor.gather = brain, args.gather_ms / 1000
     workers = Workers(args.workers, f"selfplay{args.tag}-", True, actor)
+    if different := [k for k in VOCABULARY if workers.info[k] != info[k]]:
+        workers.stop()
+        actor.stop()
+        raise SystemExit(f"The game copies' lists differ from those the model was made for ({', '.join(different)}): the game or lab/SimHostGpu changed since.")
     log = open(folder / "log.jsonl", "a")
+    probe, tally = cm.Cards(info, compile_stack=True), Tally()  # for habits.jsonl
     problems, began = {}, time.time()
     hub = Hub(args.hub or LAB / "hub.json", LAB, info) if args.helpers else None
     rules = fingerprint(LAB, "cards") if hub else None
@@ -287,17 +319,24 @@ def main():
         state = net.state_dict()
         steady_net = copy.deepcopy(net)
         cm.to_torch(steady, steady_net)
+        slow_net = copy.deepcopy(net)
+        cm.to_torch(slow, slow_net)
         new = folder / "latest.tmp"
-        torch.save(dict(net=state, steady=steady_net.state_dict(), opt=opt.state_dict(), info=info, step=step, decisions=decisions, seconds=spent, rounds=rounds), new)
+        torch.save(dict(net=state, steady=steady_net.state_dict(), slow=slow_net.state_dict(), opt=opt.state_dict(), info=info, step=step, decisions=decisions,
+                        seconds=spent, rounds=rounds), new)
         new.replace(saved)
 
     def test(kind):
         brain.load(steady)
         t = time.time()
         runs, _ = workers.test(0, 10, 900_000_000, args.test_runs)
-        brain.load(learner.w)
         line = dict(kind=kind, at=time.strftime("%Y-%m-%d %H:%M"), minutes=round(spent / 60, 1), decisions=decisions, **score(runs))
         print("  test " + show(f"ascension 10, {kind}", line), f"({(time.time() - t) / 60:.1f} min)", flush=True)
+        if args.average_slow and rounds:  # the same runs by the slower average; before the first round the two are one model
+            brain.load(slow)
+            line["slow"] = score(workers.test(0, 10, 900_000_000, args.test_runs)[0])
+            print("  test " + show("the slower average", line["slow"]), flush=True)
+        brain.load(learner.w)
         with open(folder / "tests.jsonl", "a") as f:
             f.write(json.dumps(line) + "\n")
         if line["win"] > best["win"]:  # keep the best-scoring model (the tested one is the file's "steady", or the start's net)
@@ -306,6 +345,19 @@ def main():
             best.update(win=line["win"], kind=kind, at=line["at"], decisions=decisions)
             (folder / "best.json").write_text(json.dumps(best) + "\n")
             print(f"  new best: {line['win']:.1%}, kept in best.pt", flush=True)
+
+    def habits(r, write):
+        """What the tested model would choose in this round's games, added to the hour's sums; write: the hour is over.
+        r None: only write what was summed. It only watches, so whatever goes wrong here must not end the training."""
+        try:
+            if r is not None:
+                tally.add(r.flat, r.counts, r.starts, r.each["fight"] > 0, chances(probe, steady, r), info)
+            if write and tally.passes:
+                with open(folder / "habits.jsonl", "a") as f:
+                    f.write(json.dumps(dict(at=time.strftime("%Y-%m-%d %H:%M"), decisions=decisions, rounds=rounds, **tally.line())) + "\n")
+                tally.__init__()
+        except Exception as e:
+            print(f"  habits.jsonl: left out this time ({type(e).__name__}: {e})", flush=True)
 
     try:
         offer()  # the helpers play from the start, also during the test
@@ -318,7 +370,7 @@ def main():
             others, had = helped()
             # What the helpers did not deliver is played here. A small rest is not worth a start of all game copies.
             share = (args.decisions - had) // args.workers if args.decisions - had >= args.decisions // 8 else 0
-            parts = workers.each(lambda i, w: w.collect(share, 1 + i * 25_000_000 % 800_000_000 + workers.restarts * 997 + i // 32 * 5_000_000, 10, args.lam)) if share else []
+            parts = workers.each(lambda i, w: w.collect(share, 1 + i * 25_000_000 % 800_000_000 + came * 2000 % 5_000_000 + workers.restarts * 997 + i // 32 * 5_000_000, 10, args.lam)) if share else []
             t1 = time.time()
             if actor.problem:
                 raise actor.problem
@@ -327,17 +379,19 @@ def main():
             r = Round(data, info, guide if guided > 0 and not anchor else None, args.budget, args, guided)  # the teacher is asked only if it guides
             if anchor and guided > 0:
                 r.flat["wanted"] = chances(*anchor, r)
-            loss, noted = 0.0, np.zeros(6)
+            losses_, noted = [], np.zeros(6)
             for _ in range(args.epochs):
                 for at in np.array_split(rng.permutation(r.n), max(1, round(r.n / args.minibatch))):
-                    loss, _ = learner.step(r.pieces(at), len(at), args.lr * min(1, (step + 1) / 100))
+                    losses_.append(float(learner.step(r.pieces(at), len(at), args.lr * min(1, (step + 1) / 100))[0]))
                     noted += learner.notes
                     step += 1
+            loss = float(np.mean(losses_))  # a broken number in any minibatch breaks the mean too
             noted = {name: round(float(noted[i] / max(1.0, noted[4 + i % 2])), 4) for i, name in enumerate(NOTES)}
             if not np.isfinite(loss):
                 raise SystemExit("The learning broke down (not a number). Stopped without saving; the last good save is untouched.")
             steady = {k: steady[k] + args.average * (learner.w[k] - steady[k]) for k in steady}
-            mx.eval(steady)
+            slow = {k: slow[k] + args.average_slow * (learner.w[k] - slow[k]) for k in slow}
+            mx.eval(steady, slow)
             brain.load(learner.w)  # the games go on with the model just learned
             t2 = time.time()
             rounds, decisions, spent = rounds + 1, decisions + data.n, spent + t2 - t0
@@ -346,25 +400,29 @@ def main():
             for note in [q[2] for q in parts] + [n for g in others for n in g[2]]:
                 for k, v in note["problems"].items():
                     problems[k] = problems.get(k, 0) + v
+            top = runs[runs[:, COL["ascension"]] == 10] if len(runs) else runs
             line = dict(round=rounds, minutes=round(spent / 60, 2), decisions=decisions, play=round(t1 - t0, 1), learn=round(t2 - t1, 1), guided=round(guided, 3),
                         loss=round(float(loss), 4), batch=round((actor.answered - asked) / max(1, actor.batches - batches), 1), broken=sum(problems.values()),
-                        memory_gb=round((mx.get_active_memory() + mx.get_cache_memory()) / 2 ** 30, 1), **noted, **(score(runs) if len(runs) else {}))
+                        memory_gb=round((mx.get_active_memory() + mx.get_cache_memory()) / 2 ** 30, 1), **noted, **fit(data), **(score(runs) if len(runs) else {}),
+                        **({f"a10_{k}": v for k, v in score(top).items() if k in ("runs", "win", "act1", "act2", "floor")} if len(top) else {}))
             if hub:
                 line |= dict(helped=had, helpers=hub.status())
             log.write(json.dumps(line) + "\n")
             log.flush()
             print(f"round {rounds}: {decisions:,} decisions, {data.n / (t2 - t0):,.0f}/s (play {line['play']}s, {line['batch']} at once; learn {line['learn']}s), "
-                  f"won {line.get('win', 0):.1%}, floor {line.get('floor', 0):.1f}, guided {guided:.2f}, "
+                  f"won {line.get('win', 0):.1%} (Ascension 10: {line.get('a10_win', 0):.1%}), floor {line.get('floor', 0):.1f}, guided {guided:.2f}, "
                   f"kl {noted['fight_kl']:.3f}/{noted['run_kl']:.3f}, entropy {noted['fight_entropy']:.2f}/{noted['run_entropy']:.2f}"
                   + (f", from helpers {had:,}" if hub else ""), flush=True)
-            if time.time() - last_save > 600:
+            hour = time.time() - last_test > args.test_minutes * 60
+            if rounds == came + 1 or hour or time.time() - last_save > 600:
+                habits(r, rounds == came + 1 or hour)  # a first line straight away, then one with every test
                 save()
                 last_save = time.time()
-            if time.time() - last_test > args.test_minutes * 60:
-                save()
+            if hour:
                 test(f"after {decisions / 1e6:,.1f} M")
                 last_test = time.time()
         save()
+        habits(None, True)  # what was summed since the last line
         print(f"saved after {decisions:,} decisions; problems {problems}", flush=True)
     finally:
         workers.stop()
