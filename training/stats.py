@@ -5,6 +5,7 @@
     python training/stats.py show coach-0.3.4 newer           two models side by side; * marks differences that are hardly luck
     python training/stats.py play try --model DIR --take ASTRAL_PULSE,THE_SMITH
     python training/stats.py taken try                        does the model win more or less when it has to take these cards?
+    python training/stats.py last coach-0.3.4                 the run's last fight: what sets the won ones apart from the lost ones
 
 Every model plays the same numbered runs at Ascension 10 and takes its favourite option, as in the tests and the mod. The runs are
 kept in lab/stats/NAME. 480 runs take about 15 minutes with 10 game copies; --copies sets how many play at once.
@@ -285,6 +286,57 @@ def taken(names, draws=2000):
         line(c, card == c)
 
 
+def last(names):
+    """Act 3 ends with two bosses in a row. What sets the won second fights apart from the lost ones: the model's state on arrival, or nothing that shows?"""
+    runs = [r for n in names for r in load(n)]
+    rows = []
+    for r in runs:
+        act3 = r["map_point_history"][2] if r.get("at_second_boss") and len(r["map_point_history"]) > 2 else []
+        if len(act3) < 3 or act3[-2]["map_point_type"] != "boss":
+            continue
+        before, first, _ = (p["player_stats"][0] for p in act3[-3:])
+        deck, earlier = r["final_deck"], [p["player_stats"][0] for act in r["map_point_history"] for p in act][:-2]
+        rows.append({"won": r["win"], "first": short(act3[-2]["rooms"][-1]["model_id"]).removesuffix("_BOSS"), "second": short(act3[-1]["rooms"][-1]["model_id"]).removesuffix("_BOSS"),
+                     "health before the first boss": before["current_hp"], "health lost in the first boss fight": first["damage_taken"], "health on arrival": first["current_hp"],
+                     "most health": first["max_hp"], "potions used in the first boss fight": len(first.get("potion_used") or []),
+                     "potions used before the two bosses": sum(len(p.get("potion_used") or []) for p in earlier), "cards in the deck": len(deck),
+                     "upgraded cards": sum(c.endswith("+") for c in deck), "starter Strikes and Defends": sum(c.rstrip("+").startswith(("STRIKE_", "DEFEND_")) for c in deck),
+                     "relics": len(r["final_relics"]), "owned": {"card " + c.rstrip("+") for c in deck} | {"relic " + x for x in r["final_relics"]}})
+    won, lost = [x for x in rows if x["won"]], [x for x in rows if not x["won"]]
+    if not any(r.get("at_second_boss") for r in runs):
+        raise SystemExit("None of these runs came to a second boss in act 3: they were played at an ascension without one, or none got that far.")
+    if not won or not lost:
+        raise SystemExit(f"{len(rows)} of {len(runs)} runs reached the last fight, {len(won)} won it: too few to compare.")
+    print(f"{', '.join(names)}: {len(runs)} runs, {np.mean([r['win'] for r in runs]):.1%} won. {len(rows)} reached the last fight, the second boss of act 3, and won it in {share([len(rows), len(won)]).strip()}.")
+    print(f"With every last fight won, {len(rows) / len(runs):.1%} of the runs would be won.")
+    if any("offers" in r for r in runs):
+        print("NOTE: some of these runs were played with --take, which makes the model take cards it would not choose.")
+    print("In brackets: where the true share probably lies. *: hardly luck (more than three standard errors apart, with at least ten fights won and ten lost).")
+    print(f"\n## On arrival at the last fight\n   {'average':<38} {'won':>7} {'lost':>7}")
+    for key in [k for k in rows[0] if k not in ("won", "first", "second", "owned")]:
+        a, b = (np.array([x[key] for x in part], float) for part in (won, lost))
+        error = math.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b)) if min(len(a), len(b)) > 1 else 0
+        print(f"   {key:<38} {a.mean():7.1f} {b.mean():7.1f}  {'*' if min(len(a), len(b)) >= 10 and error and abs(a.mean() - b.mean()) > 3 * error else ''}")
+    tables = [("Last fight won, by health on arrival", lambda x: next(f"{lo:>3} to {hi}" for lo, hi in ((0, 19), (20, 34), (35, 49), (50, 64), (65, math.inf)) if x["health on arrival"] <= hi).replace("to inf", "or more")),
+              ("Last fight won, by its boss", lambda x: x["second"]), ("Last fight won, by the boss before it", lambda x: x["first"])]
+    for title, group in tables:
+        print(f"\n## {title}")
+        for k in sorted({group(x) for x in rows}):
+            part = [x for x in rows if group(x) == k]
+            print(f"   {k:<34} {share([len(part), sum(x['won'] for x in part)])} of {len(part):<5} arriving with {np.mean([x['health on arrival'] for x in part]):3.0f} health")
+    print("\n## Cards and relics whose owners win the last fight more or less often than the others (at least 30 runs each way)")
+    print("   What goes together, not what causes what: a card may be taken more in runs that already go well.")
+    found = []
+    for thing in sorted({t for x in rows for t in x["owned"]}):
+        a, b = ([sum((thing in x["owned"]) == owns for x in rows), sum(x["won"] for x in rows if (thing in x["owned"]) == owns)] for owns in (True, False))
+        if min(a[0], b[0]) >= 30 and apart(a, b):
+            found.append((a[1] / a[0] - b[1] / b[0], thing, a, b))
+    for _, thing, a, b in sorted(found, reverse=True):
+        print(f"   {thing:<34} with it {share(a)} of {a[0]:<4}  without {share(b)} of {b[0]}")
+    if not found:
+        print("   none")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="what", required=True)
@@ -299,6 +351,8 @@ def main():
     q.add_argument("--share", type=float, default=0.5, help="in what share of the offers it has to")
     q = sub.add_parser("taken", help="what taking the named cards did (runs played with --take)")
     q.add_argument("names", nargs="+", help="several are counted together")
+    q = sub.add_parser("last", help="the run's last fight: what sets the won ones apart from the lost ones")
+    q.add_argument("names", nargs="+", help="several are counted together")
     q = sub.add_parser("show", help="show the counts of one model, or of two side by side")
     q.add_argument("names", nargs="+")
     q.add_argument("--all", action="store_true", help="every row instead of the top and bottom ones")
@@ -308,6 +362,8 @@ def main():
         taken([args.name]) if args.take else show([args.name])
     elif args.what == "taken":
         taken(args.names)
+    elif args.what == "last":
+        last(args.names)
     elif len(args.names) > 2:
         p.error("show takes one or two names")
     else:
