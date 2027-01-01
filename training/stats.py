@@ -7,6 +7,8 @@
     python training/stats.py taken try                        does the model win more or less when it has to take these cards?
     python training/stats.py play try --model DIR --no-rest 0-100
     python training/stats.py norest try                       does the model win more or less when it must not heal at a rest site?
+    python training/stats.py play try --model DIR --no-heal 1 plays as the experimental training does (designs.py train --no-heal): at that
+                                                              share of the rest sites healing is not offered while there is something else
     python training/stats.py last coach-0.3.4                 the run's last fight: what sets the won ones apart from the lost ones
     python training/stats.py first coach-0.3.4                the boss before it, where the health for the last fight is kept or lost
 
@@ -82,7 +84,8 @@ def play(args):
         with open(folder / f"copy-{copy}.log", "w") as log:
             process = subprocess.Popen([DOTNET, str(dll), "history", str(model), str(args.ascension), str(first), "1e9", str(out), "favourite", f"runs={share}",
                                         *([f"take={args.take}", f"share={args.share}"] if args.take else []),
-                                        *([f"norest={args.no_rest[0] / 100}-{args.no_rest[1] / 100}", f"share={args.share}"] if args.no_rest else [])],
+                                        *([f"norest={args.no_rest[0] / 100}-{args.no_rest[1] / 100}", f"share={args.share}"] if args.no_rest else []),
+                                        *([f"noheal={args.no_heal}"] if args.no_heal else [])],
                                        stdout=log, stderr=subprocess.STDOUT, env=env, **lower)
         tie(process)
         copies.append([process, out, -1, time.time()])
@@ -108,7 +111,7 @@ def play(args):
     done = len(load(args.name))
     about = args.model / "model.json"
     about = json.loads(about.read_text(encoding="utf-8")) if about.exists() else {}
-    (folder / "about.json").write_text(json.dumps(dict(runs=done, ascension=args.ascension, first=args.first, take=args.take, no_rest=args.no_rest, share=args.share if args.take or args.no_rest else None, played=time.strftime("%Y-%m-%d %H:%M"),
+    (folder / "about.json").write_text(json.dumps(dict(runs=done, ascension=args.ascension, first=args.first, take=args.take, no_rest=args.no_rest, no_heal=args.no_heal or None, share=args.share if args.take or args.no_rest else None, played=time.strftime("%Y-%m-%d %H:%M"),
                                                        **{k: about.get(k) for k in ("run", "save", "decisions")}), indent=1), encoding="utf-8")
     if done < args.runs:
         print(f"NOTE: only {done} of {args.runs} runs were finished. See {folder / 'copy-*.log'}")
@@ -222,8 +225,8 @@ TABLES = [("Overall", 1, None, 0, False), ("Where lost runs end", 1, None, 0, Fa
 def show(names, everything=False):
     all_counts = [Counts(n) for n in names]
     a, b = all_counts[0], all_counts[-1]
-    if any("offers" in r or "rests" in r for n in names for r in load(n)):
-        print("NOTE: some of these runs were played with --take or --no-rest, which make the model choose what it would not.")
+    if any("offers" in r or "rests" in r or r.get("no_heal_floors") for n in names for r in load(n)):
+        print("NOTE: some of these runs were played with --take, --no-rest or --no-heal, which make the model choose what it would not.")
     print(", ".join(f"{c.name}: {c.runs} runs, {c.late} reached act 3 with {c.deck:.0f} cards on average" for c in all_counts))
     print("In brackets: where the true share probably lies." + (" *: hardly luck (that large by chance in about 1 of 400 rows)." if a is not b else ""))
     for title, fewest, top, bottom, own in TABLES:
@@ -320,8 +323,8 @@ def last(names):
         raise SystemExit(f"{len(rows)} of {len(runs)} runs reached the last fight, {len(won)} won it: too few to compare.")
     print(f"{', '.join(names)}: {len(runs)} runs, {np.mean([r['win'] for r in runs]):.1%} won. {len(rows)} reached the last fight, the second boss of act 3, and won it in {share([len(rows), len(won)]).strip()}.")
     print(f"With every last fight won, {len(rows) / len(runs):.1%} of the runs would be won.")
-    if any("offers" in r or "rests" in r for r in runs):
-        print("NOTE: some of these runs were played with --take or --no-rest, which make the model choose what it would not.")
+    if any("offers" in r or "rests" in r or r.get("no_heal_floors") for r in runs):
+        print("NOTE: some of these runs were played with --take, --no-rest or --no-heal, which make the model choose what it would not.")
     print("In brackets: where the true share probably lies. *: hardly luck (more than three standard errors apart, with at least ten fights won and ten lost).")
     print(f"\n## On arrival at the last fight\n   {'average':<38} {'won':>7} {'lost':>7}")
     for key in [k for k in rows[0] if k not in ("won", "first", "second", "owned")]:
@@ -439,8 +442,8 @@ def first(names):
     print(f"{', '.join(names)}: {len(runs)} runs. {len(rows)} reached the first of act 3's two bosses: {len(dead)} died in that fight, "
           f"{len(low)} came out of it with under 50 health, {len(well)} with 50 or more.")
     print(f"The last fight was then won by {share([len(low), sum(x['won'] for x in low)]).strip()} of those under 50, and by {share([len(well), sum(x['won'] for x in well)]).strip()} of those with 50 or more.")
-    if any("offers" in r or "rests" in r for r in runs):
-        print("NOTE: some of these runs were played with --take or --no-rest, which make the model choose what it would not.")
+    if any("offers" in r or "rests" in r or r.get("no_heal_floors") for r in runs):
+        print("NOTE: some of these runs were played with --take, --no-rest or --no-heal, which make the model choose what it would not.")
     print("Health lost: from the start of the fight to its end, healing in the fight counted in; all of it for a run that died there.")
     print("Hurt: died in this fight or left it with under 50 health. In brackets: where the true share probably lies. Turns: of the fights survived.")
 
@@ -484,6 +487,7 @@ def main():
     q.add_argument("--take", help="cards the model sometimes has to take when they are offered, such as ASTRAL_PULSE,THE_SMITH")
     q.add_argument("--share", type=float, default=0.5, help="in what share of the offers, or of the rest sites, the coin decides against the model")
     q.add_argument("--no-rest", type=lambda x: tuple(int(v) for v in x.split("-")), help="health range, in per cent of the most, in which the model sometimes must not heal at a rest site, such as 0-100")
+    q.add_argument("--no-heal", type=float, default=0.0, help="the share of rest sites where healing is not offered while there is something else to do, as in designs.py train --no-heal")
     q = sub.add_parser("taken", help="what taking the named cards did (runs played with --take)")
     q.add_argument("names", nargs="+", help="several are counted together")
     q = sub.add_parser("norest", help="what not being allowed to heal at a rest site did (runs played with --no-rest)")
@@ -499,6 +503,8 @@ def main():
     if args.what == "play":
         if args.no_rest and (args.take or len(args.no_rest) != 2 or not 0 <= args.no_rest[0] < args.no_rest[1] <= 100):
             p.error("--no-rest takes a range in per cent such as 0-100, and not together with --take")
+        if not 0 <= args.no_heal <= 1 or args.no_heal and (args.take or args.no_rest):
+            p.error("--no-heal takes a share from 0 to 1, and not together with --take or --no-rest")
         play(args)
         taken([args.name]) if args.take else norest([args.name]) if args.no_rest else show([args.name])
     elif args.what == "taken":

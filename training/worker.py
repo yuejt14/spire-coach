@@ -28,6 +28,9 @@ INTS = ["counts", "card_ids", "card_marks", "enemy_ids", "relic_ids", "power_own
 FLOATS = ["globals", "card_data", "enemy_data", "power_amounts", "relic_amounts", "option_data", "log_probs", "values", "advantages", "returns", "win_returns"]
 RESULT = ["won", "act", "floor", "fights_won", "fight_decisions", "run_decisions", "ascension", "deck", "relics", "potions"]
 PATIENCE = 300  # seconds without an answer before a worker counts as stuck
+# For experiments: SIM_BUILD=-rest takes the game copies from lab/SimHostRun-rest and lab/SimHostGpu-rest, so that a changed
+# game side can be tried while lab/SimHostRun and lab/SimHostGpu, which the helpers must match, stay as they are.
+BUILD = os.environ.get("SIM_BUILD", "")
 
 
 def save_power(process):
@@ -66,7 +69,7 @@ class Worker:
         self.log = open(LAB / "logs" / f"{name}worker{number}.log", "a")
         # Below normal priority keeps the computer usable while it trains.
         # With an actor, the model on the graphics card chooses instead of the one inside the game copy.
-        command = [str(LAB / "SimHostRun/bin/Release/net9.0/SimHost.dll"), "worker"] if actor is None else [str(LAB / "SimHostGpu/bin/Release/net9.0/SimHost.dll"), "worker", actor.name, str(number)]
+        command = [str(LAB / f"SimHostRun{BUILD}/bin/Release/net9.0/SimHost.dll"), "worker"] if actor is None else [str(LAB / f"SimHostGpu{BUILD}/bin/Release/net9.0/SimHost.dll"), "worker", actor.name, str(number)]
         lower = dict(creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS) if WINDOWS else dict(preexec_fn=lambda: os.nice(5))
         self.process = subprocess.Popen([DOTNET, *command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env=env, **lower)
         tie(self.process)

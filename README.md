@@ -25,6 +25,12 @@ Needs Windows, an NVIDIA graphics card, the .NET 9 SDK, and Python 3.13 with num
 - `... stats.py last NAME` looks at the run's last fight, the second of act 3's two bosses: health on arrival, potions used on the way, deck and relics, for the fights won and the fights lost.
 - `... stats.py first NAME` looks at the boss before it, where the health for the last fight is kept or lost: health lost by boss, by the fight's length, by the health before it and by what the deck holds.
 
+## An experiment: less resting in practice
+`training/designs.py train cards --guide 0 --no-heal 0.5 --tag=-rest` trains the bigger model on a Windows PC with an NVIDIA card, and at half of the rest sites of its practice runs healing is not offered while there is something else to do there (upgrade a card, or what a relic adds). Tests are played by the game's own rules. It is off unless asked for, and a training started with it can only go on with it.
+- The changed game side is built into a folder of its own, `lab\SimHostGpu-rest` (as step 2 under "Main PC", into that folder), and `set SIM_BUILD=-rest` in the window that starts the training makes the game copies come from there. `lab\SimHostRun` and `lab\SimHostGpu`, which the helpers must match, stay as they are.
+- A second training without `--no-heal`, with another `--tag` and the same build, is what to compare it with: `tests.jsonl` of both, by decisions.
+- `... stats.py play NAME --model DIR --no-heal 1` lets a model play numbered runs under the same rule.
+
 ## What a training's model tends to choose, hour by hour
 `training/mac/selfplay.py` asks the tested model for its chances on a round of its practice games every ten minutes and writes the sums once an hour into the run's `habits.jsonl`. `lab/venv/bin/python training/habits.py RUN` shows the last six hours next to the run's first six: how random the choices are for every kind of decision, and for cards, shop items, relics, rest sites, paths and events the chance to take each when it is offered. Alarms come first: a kind of decision that became much more or less random, and anything offered often that the model all but never takes.
 

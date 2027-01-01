@@ -84,6 +84,7 @@ public sealed class Worker(Pump pump, CharacterModel hero, Stream input, Stream 
             cards = Vocabulary.Cards, marks = Vocabulary.Marks, powers = Vocabulary.Powers, monsters = Vocabulary.Monsters, relics = Vocabulary.Relics, potions = Vocabulary.Potions, words = Vocabulary.Words,
             cardRows = Vocabulary.CardRows, kinds = Observation.Kinds, fightKinds = Observation.FightKinds, inFightAt = Observation.InFightAt,
             globalSize = Observation.GlobalSize, cardSize = Observation.CardSize, enemySize = Observation.EnemySize, optionSize = Observation.OptionSize, weights = _net.Size,
+            noHeal = NoHeal, // so that a trainer can tell that its game copies really play the experiment it asked for
         });
         _to.Write(hello.Length); _to.Write(hello); _to.Flush();
         while (true)
@@ -118,6 +119,12 @@ public sealed class Worker(Pump pump, CharacterModel hero, Stream input, Stream 
         _lambda = _from.ReadSingle();
     }
 
+    /// <summary>
+    /// For experiments only: SIM_NO_HEAL=0.5 takes healing away at that share of the rest sites of practice runs (FullRun.NoHealShare).
+    /// Test runs are played by the game's own rules. Not set: nothing changes.
+    /// </summary>
+    private static readonly double NoHeal = double.TryParse(Environment.GetEnvironmentVariable("SIM_NO_HEAL"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double share) ? Math.Clamp(share, 0, 1) : 0;
+
     /// <summary>Plays until the trainer wants something else than more play.</summary>
     private void PlayRuns()
     {
@@ -132,7 +139,7 @@ public sealed class Worker(Pump pump, CharacterModel hero, Stream input, Stream 
             _run = new Batch();
             try
             {
-                var run = new FullRun(pump, hero, ascension, seed) { FightBrain = brain, RunBrain = brain, Reached = (what, share) => _run.Earn(Reward(what, share), what == Milestone.Won) };
+                var run = new FullRun(pump, hero, ascension, seed) { FightBrain = brain, RunBrain = brain, NoHealShare = NoHeal, Reached = (what, share) => _run.Earn(Reward(what, share), what == Milestone.Won) };
                 var result = run.Play();
                 if (_waiting != null) return; // only wound down
                 _run.Finish(0, 0, _lambda);

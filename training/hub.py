@@ -4,6 +4,7 @@ Every message is signed with a key that only these PCs know. Messages hold plain
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import struct
 import threading
@@ -58,7 +59,8 @@ def sign(key, *parts):
 def fingerprint(lab, design):
     """The same game and the same rules on every PC, or its games would teach something wrong."""
     h = hashlib.sha256()
-    for path in ("game/sts2.dll", f"{'SimHostRun' if design == 'inside' else 'SimHostGpu'}/bin/Release/net9.0/SimHost.dll"):
+    build = os.environ.get("SIM_BUILD", "")  # another build of the game copies, as worker.py starts it then
+    for path in ("game/sts2.dll", f"{'SimHostRun' if design == 'inside' else 'SimHostGpu'}{build}/bin/Release/net9.0/SimHost.dll"):
         h.update((lab / path).read_bytes() if (lab / path).exists() else b"-")
     return h.hexdigest()[:16]
 

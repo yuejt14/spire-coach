@@ -6,12 +6,17 @@
   designs.py train <design> --minutes N  go on by playing, first still guided by the teacher
   designs.py train cards --minutes 0 --start lab/runs/follow-cards/latest.pt --teacher FILE --workers 64
                                          without end (until a STOP file), saving every 10 minutes and going on from the save,
-                                         with an A10 test every --test-minutes; on a Mac the graphics chip answers in MLX"""
+                                         with an A10 test every --test-minutes; on a Mac the graphics chip answers in MLX
+  designs.py train cards --minutes 0 --start FILE --guide 0 --no-heal 0.5 --tag=-rest
+                                         an experiment: in practice, healing is not offered at half of the rest sites while there is
+                                         something else to do there. Tests are played by the game's own rules. With --guide 0 no
+                                         teacher is needed. SIM_BUILD=-rest takes the game copies from lab/SimHostGpu-rest (worker.py)"""
 import argparse
 import copy
 import ctypes
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -21,7 +26,7 @@ import torch.nn.functional as F
 
 from model import RunNet
 from nets import DESIGNS, size
-from train import Data, best_device, settle, score, show
+from train import VOCABULARY, Data, best_device, settle, score, show
 from worker import LAB, Workers
 
 LESSONS = LAB / "lessons"
@@ -252,23 +257,34 @@ def learn(net, opt, data, guide, guided, args):
 
 def train(args):
     from actor import Actor  # plays the games: Windows only, not needed to teach
-    guide, info = teacher()
     folder = LAB / "runs" / f"design-{args.design}{args.tag}"
+    saved = folder / "latest.pt"
+    old = torch.load(saved if saved.exists() else args.start or LESSONS / f"taught_{args.design}.pt", map_location=DEVICE, weights_only=True)
+    if args.guide > 0 or "info" not in old:
+        guide, info = teacher()
+        if different := [k for k in VOCABULARY if "info" in old and old["info"][k] != info[k]]:
+            raise SystemExit(f"The model's lists differ from the teacher's ({', '.join(different)}): they do not belong together.")
+    else:
+        guide, info = None, old["info"]  # not guided: the model's own lists are all that is needed
+    if saved.exists() and old.get("no_heal", 0.0) != args.no_heal:
+        raise SystemExit(f"This training was started with --no-heal {old.get('no_heal', 0.0)} and cannot go on with --no-heal {args.no_heal}: it would no longer be the same experiment.")
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "STOP").unlink(missing_ok=True)
     net, opt = fresh(args.design, info)
-    saved = folder / "latest.pt"
     began, spent, step, decisions, problems, notes = time.time(), 0.0, 0, 0, {}, []
+    if args.no_heal:
+        os.environ["SIM_NO_HEAL"] = repr(args.no_heal)  # the game copies read it when they start (Worker.cs)
+        print(f"experiment: in practice, healing is not offered at {args.no_heal:.0%} of the rest sites while there is something else to do", flush=True)
+    else:
+        os.environ.pop("SIM_NO_HEAL", None)
     if saved.exists():  # go on where it stopped
-        old = torch.load(saved, map_location=DEVICE, weights_only=True)
         net.load_state_dict(old["net"]), opt.load_state_dict(old["opt"])
         steady = copy.deepcopy(net)
         steady.load_state_dict(old["steady"])
         step, decisions, spent = old["step"], old["decisions"], old["seconds"]
         print(f"going on after {step} rounds, {decisions:,} decisions, {spent / 60:.0f} minutes", flush=True)
     else:
-        start = args.start or LESSONS / f"taught_{args.design}.pt"
-        net.load_state_dict(torch.load(start, map_location=DEVICE, weights_only=True)["net"])
+        net.load_state_dict(old["net"])
         steady = copy.deepcopy(net)  # the average of its recent selves plays the tests
     for group in opt.param_groups:
         group["lr"] = args.lr
@@ -281,6 +297,16 @@ def train(args):
     playing = lambda model: MlxBrain(model, info) if mlx else model
     actor.net = playing(net)
     workers = Workers(args.workers, f"design-{args.design}{args.tag}-", args.quiet, actor)
+    if different := [k for k in VOCABULARY if workers.info[k] != info[k]]:
+        workers.stop()
+        actor.stop()
+        raise SystemExit(f"The game copies' lists differ from those the model was made for ({', '.join(different)}): the game or the game copies' build changed since.")
+    if abs(workers.info.get("noHeal", 0.0) - args.no_heal) > 1e-9:
+        workers.stop()
+        actor.stop()
+        raise SystemExit(f"The game copies take healing away at {workers.info.get('noHeal', 0.0):.0%} of the rest sites, not at {args.no_heal:.0%}: they are not built from the current src/SimHost. "
+                         "Build it into lab/SimHostGpu-rest and set SIM_BUILD=-rest in this window (see the top of this file).")
+    del old
     if args.cores:
         for w in workers.all:
             ctypes.windll.kernel32.SetProcessAffinityMask(ctypes.c_void_p(int(w.process._handle)), ctypes.c_size_t((1 << 2 * args.cores) - 1))
@@ -297,7 +323,7 @@ def train(args):
 
     def save():
         new = folder / "latest.tmp"
-        torch.save(dict(net=net.state_dict(), steady=steady.state_dict(), opt=opt.state_dict(), info=info, step=step, decisions=decisions, seconds=spent), new)
+        torch.save(dict(net=net.state_dict(), steady=steady.state_dict(), opt=opt.state_dict(), info=info, step=step, decisions=decisions, seconds=spent, no_heal=args.no_heal), new)
         new.replace(saved)
 
     if step == 0:
@@ -329,7 +355,7 @@ def train(args):
             for k, v in q["problems"].items():
                 problems[k] = problems.get(k, 0) + v
         step, decisions, spent = step + 1, decisions + data.n, spent + t2 - t0
-        line = dict(step=step, minutes=round(spent / 60, 2), decisions=decisions, play=round(t1 - t0, 2), learn=round(t2 - t1, 2), guided=round(guided, 3), broken=sum(problems.values()),
+        line = dict(step=step, minutes=round(spent / 60, 2), decisions=decisions, play=round(t1 - t0, 2), learn=round(t2 - t1, 2), guided=round(guided, 3), no_heal=args.no_heal, broken=sum(problems.values()),
                     memory_mb=max(q["memoryMb"] for q in notes), batch=round((actor.answered - asked) / max(1, actor.batches), 1), **stats, **(score(runs) if len(runs) else {}))
         actor.batches = 0
         log.write(json.dumps(line) + "\n")
@@ -419,12 +445,15 @@ if __name__ == "__main__":
     p.add_argument("--test-minutes", type=float, default=60, help="train --minutes 0: how often to test at A10")
     p.add_argument("--start", type=Path, help="train: the model to start from, for example lab/runs/follow-cards/latest.pt")
     p.add_argument("--tag", default="")
+    p.add_argument("--no-heal", type=float, default=0.0, help="train, an experiment: the share of rest sites in practice where healing is not offered while there is something else to do")
     p.add_argument("--lessons", type=Path, default=LESSONS, help="folder with the games_*.npz to learn from, for example lab/runs/regent/lessons")
     p.add_argument("--passes", type=int, default=3, help="follow: how often each lesson file is learned from")
     p.add_argument("--load", type=float, default=1.0, help="follow: largest share of the time the graphics chip may work, for example 0.5")
     p.add_argument("--judge-minutes", type=float, default=10, help="follow: how often to judge on the files kept aside")
     p.add_argument("--teacher", type=Path, help="the model to copy; teacher.pt in the lessons folder unless given, for example lab/runs/regent/latest.pt")
     a = p.parse_args()
+    if not 0 <= a.no_heal <= 1:
+        p.error("--no-heal takes a share from 0 to 1")
     LESSONS, TEACHER = a.lessons, a.teacher or a.lessons / "teacher.pt"
     first = a.what in ("teach", "follow")
     a.epochs, a.minibatch, a.lr = a.epochs or (5 if first else 2), a.minibatch or (4096 if first else 8192), a.lr or (3e-4 if a.what == "follow" else 5e-4 if first else 1e-4)

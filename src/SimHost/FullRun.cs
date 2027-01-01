@@ -67,6 +67,18 @@ public sealed class FullRun(Pump pump, CharacterModel character, int ascension, 
     /// <summary>For testing only: enough health to see the whole game.</summary>
     public int TestHealth;
 
+    /// <summary>
+    /// For experiments only, 0 otherwise: at this share of the rest sites healing is not offered while there is something else to do
+    /// there (upgrade a card, or what a relic adds). Which rest sites depends on the run's number and the floor alone.
+    /// </summary>
+    public double NoHealShare;
+
+    /// <summary>
+    /// The floors of the rest sites where healing was not offered at first. Where a relic allows a second choice, healing is
+    /// the only thing left for it and is taken after all.
+    /// </summary>
+    public readonly List<int> NoHealFloors = [];
+
     /// <summary>For testing only: a Foul Potion in every shop.</summary>
     public bool TestFoulPotion;
 
@@ -232,9 +244,28 @@ public sealed class FullRun(Pump pump, CharacterModel character, int ascension, 
             var options = new List<RunOption>();
             for (int i = 0; i < room.Options.Count; i++)
                 if (room.Options[i].IsEnabled) options.Add(new(RunOptionKind.Rest, room.Options[i].OptionId, i));
+            if (NoHealShare > 0 && options.Any(o => o.Label == "HEAL") && options.Any(o => o.Label != "HEAL") && RestCoin(seed, _state.TotalFloor) < NoHealShare)
+            {
+                options.RemoveAll(o => o.Label == "HEAL");
+                if (!NoHealFloors.Contains(_state.TotalFloor)) NoHealFloors.Add(_state.TotalFloor);
+            }
             if (options.Count == 0) return;
             Do(Run.RestSiteSynchronizer.ChooseLocalOption((int)Choose("Rest site", options).Item!), "Resting");
         }
+    }
+
+    /// <summary>A number from 0 to 1 that depends on the run and the floor alone, and draws nothing from the game's own dice (SplitMix64).</summary>
+    private static double RestCoin(int seed, int floor)
+    {
+        ulong z = ((ulong)(uint)seed << 20) + (ulong)floor + 0x9E3779B97F4A7C15;
+        for (int i = 0; i < 2; i++)
+        {
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+            z ^= z >> 31;
+            z += 0x9E3779B97F4A7C15;
+        }
+        return (z >> 11) / (double)(1UL << 53);
     }
 
     public void PlayShop(MerchantInventory shop)

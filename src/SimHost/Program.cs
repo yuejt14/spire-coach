@@ -307,6 +307,7 @@ internal static class Runner
             // history <weights file or random> <ascension> <firstSeed> <seconds> <output> [favourite] [runs=N] [take=CARD,CARD share=0.5]: writes run records in the format of the game's own .run files, one per line.
             // favourite: the model takes its best option, as in the tests and the mod, instead of drawing from its chances. runs: stops after that many.
             // take: the model has to take these cards in that share of the times they are offered (TakingBrain). See training/stats.py
+            // noheal=0.5: at that share of the rest sites healing is not offered while there is something else to do, as in a training with SIM_NO_HEAL.
             // norest=0.4-0.8: at rest sites with its health in that range, the model must not heal in that share of the times (NoRestBrain).
             LiveRules.Install();
             MissingScreens.Install();
@@ -322,6 +323,8 @@ internal static class Runner
             if (take?.FirstOrDefault(c => ModelDb.AllCards.All(q => q.Id.Entry != c)) is { } unknown) { Console.WriteLine($"There is no card called {unknown}."); return 1; }
             var norest = args.FirstOrDefault(a => a.StartsWith("norest="))?[7..].Split('-').Select(x => double.Parse(x, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
             if (norest != null && (norest.Length != 2 || take != null)) { Console.WriteLine("norest= takes a range such as 0.4-0.8, and not together with take=."); return 1; }
+            double noHeal = args.FirstOrDefault(a => a.StartsWith("noheal=")) is { } ban ? double.Parse(ban[7..], System.Globalization.CultureInfo.InvariantCulture) : 0;
+            if (noHeal < 0 || noHeal > 1 || noHeal > 0 && (take != null || norest != null)) { Console.WriteLine("noheal= takes a share from 0 to 1, and not together with take= or norest=."); return 1; }
             int asc = int.Parse(args[2]), first = int.Parse(args[3]), broken = 0, count = 0;
             var watch = Stopwatch.StartNew();
             using var file = new StreamWriter(args[5]);
@@ -331,9 +334,10 @@ internal static class Runner
                 IBrain player = random ? new RuleBrain(seed) : norest != null ? new NoRestBrain(net, dice, norest[0], norest[1], share, seed) : take == null ? new ModelBrain(net, dice) : new TakingBrain(net, dice, take, share, seed);
                 try
                 {
-                    new FullRun(pump, hero, asc, seed)
+                    FullRun? playing = null;
+                    playing = new FullRun(pump, hero, asc, seed)
                     {
-                        FightBrain = player, RunBrain = player as IRunBrain ?? new RandomRunBrain(seed), TestHealth = random ? 9000 : 0,
+                        FightBrain = player, RunBrain = player as IRunBrain ?? new RandomRunBrain(seed), TestHealth = random ? 9000 : 0, NoHealShare = noHeal,
                         Ended = (state, won) =>
                         {
                             var record = new MegaCrit.Sts2.Core.Runs.RunHistory
@@ -354,11 +358,13 @@ internal static class Runner
                             node["at_second_boss"] = state.Map.SecondBossMapPoint != null && state.CurrentMapPoint == state.Map.SecondBossMapPoint;
                             if (player is TakingBrain taking) (node["offers"], node["used"]) = (taking.Offers, taking.Used);
                             if (player is NoRestBrain resting) node["rests"] = resting.Rests;
+                            if (noHeal > 0) node["no_heal_floors"] = new System.Text.Json.Nodes.JsonArray(playing!.NoHealFloors.Select(f => (System.Text.Json.Nodes.JsonNode?)f).ToArray());
                             file.WriteLine(node.ToJsonString());
                             file.Flush();
                             static System.Text.Json.Nodes.JsonArray Names(IEnumerable<string> names) => new(names.Select(n => (System.Text.Json.Nodes.JsonNode?)n).ToArray());
                         },
-                    }.Play();
+                    };
+                    playing.Play();
                     count++;
                 }
                 catch (Exception e) { if (++broken < 3) Console.WriteLine($"BROKEN seed {seed}: {e.GetBaseException()}"); }
