@@ -23,7 +23,9 @@ card by card, copying regent     12-30 04:30   55.3% (480 runs)       learned by
 selfplay-cards-ppo (PPO, no pull) 12-30 15:10  60.8% -> 51.5%         collapsed, stopped
 selfplay-cards-ppo2, pull on     12-30/31      about 65-66%           best.pt 69.2% (a lucky high test)
 selfplay-cards-ppo2, pull off    12-31         about 64%, sliding     stopped 19:17
-selfplay-cards-ppo3, no pull     from 12-31    about 64.5-65% flat    slower average ~65.3%
+selfplay-cards-ppo3, no pull     from 12-31    about 64.8% flat       slower average 66.3%, ~68% lately
+design-cards-control (desktop)   01-01         65.7% (3,360 runs)     from ppo3-155m, stopped at 27 M
+design-cards-rest50 (desktop)    01-01         64.2% (3,840 runs)     less healing in practice, stopped at 55 M
 coach-0.3.4 in the mod           12-31         about 66%              = ppo2 best.pt
 Yardstick: SpireNet Regent                     93.4% (1,000 runs)     goal: 99%, solo and co-op
 ```
@@ -122,6 +124,13 @@ Yardstick: SpireNet Regent                     93.4% (1,000 runs)     goal: 99%,
   the first matches for rest50's weaker stretch. A lead, picked after looking: rest50 gets past act 2 more often (89.9%
   against 87.6%) but wins less often from there (71.2% against 75.0%). Desktop's suggestion: let both run until control
   reaches ~34 M.
+- **Finished, ~20:25, owner's decision on the desktop** (no reason given, no next step chosen): both stopped cleanly,
+  saves kept. **No gain from either, and no clear difference.** Start 64.9% (960 runs, ±3.0); control 65.7% (3,360 runs,
+  ±1.6); rest50 64.2% (3,840 runs, ±1.5). At equal decisions (3 pairs, to 21 M): control 64.3%, rest50 66.3%, ±3.5.
+  rest50's later dip was not a decline: its last test, at 54.5 M, was 66.0%; its five tests from 27 M average 63.0% (±1.9).
+  Control stopped before the matching tests. The act 2 / act 3 split stays a lead only.
+  Reading: less resting in practice didn't lift the plateau. This is the third training from the ~65% level that stayed
+  flat (with ppo3 and control), which points away from practice-rule tweaks.
 - ppo3 on the Mac at 19:31 (286 M, 22 tests): usual average 64.8%, slower average 66.3%. Since 09:00 the slower one has
   been ahead in 10 of 11 tests, by ~3 points (about 68.4% against 65.2% over the last six). Same seeds every test, so
   not yet confirmed on new seeds.
