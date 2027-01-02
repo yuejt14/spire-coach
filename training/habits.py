@@ -28,15 +28,33 @@ WATCHED = ("Card", "Buy", "Relic", "Rest", "Event")  # where an option the model
 OFTEN, HARDLY, FAR, ENOUGH = 200, 0.01, 0.2, 500  # offers for a verdict; "never taken"; randomness this far from the start; decisions for a verdict
 
 
-def card_rewards(kinds, options, fight, info):
-    """Which decisions are card rewards: the choices between fights that offer cards to take (FullRun.cs offers cards of
-    this kind nowhere else, and beside them only the choices that stand for not taking one). kinds: every option's kind, flat;
-    options: how many options each decision has; fight: per decision."""
-    if info["kinds"] != info["fightKinds"] + len(RUN) or info["fightKinds"] != len(FIGHT):
+def about(kinds, options, info):
+    """What each decision is about: the kind most of its options have, leaving aside those that only stand beside the
+    others (SIDE) unless it has no others. kinds: every option's kind, flat; options: how many options each decision has.
+    With it, how many options of every kind each decision has."""
+    n, fights = len(options), info["fightKinds"]
+    if fights != len(FIGHT) or info["kinds"] != fights + len(RUN):
         raise ValueError("the game has other kinds of options than habits.py knows (Decision.cs, Choices.cs)")
-    owner = np.repeat(np.arange(len(options)), options)
-    cards = np.asarray(kinds) == info["fightKinds"] + RUN.index("Card")
-    return (np.bincount(owner[cards], minlength=len(options)) > 0) & ~np.asarray(fight, bool)
+    wide = fights + len(RUN)
+    per = np.bincount(np.repeat(np.arange(n), options) * wide + np.asarray(kinds, np.int64), minlength=n * wide).reshape(n, wide)
+    main = per.copy()
+    main[:, [fights + RUN.index(k) for k in SIDE]] = 0
+    return np.where(main.sum(1) > 0, main.argmax(1), per.argmax(1)), per
+
+
+OPEN = {"cards": ("Card",), "shops": ("Buy",), "events": ("Event", "Relic")}  # --open-...: the kinds of decision each acts on
+
+
+def open_weights(kinds, options, fight, info, weights):
+    """For every decision the weight of keeping all its options' chances away from zero (selfplay.py --open-cards,
+    --open-shops, --open-events): weights names them as OPEN does. A decision is of a kind exactly when the tracker
+    counts it as that kind (about). Nothing in a fight has a weight."""
+    code, _ = about(kinds, options, info)
+    out = np.zeros(len(options), np.float32)
+    for name, weight in weights.items():
+        for kind in OPEN[name]:
+            out[~np.asarray(fight, bool) & (code == info["fightKinds"] + RUN.index(kind))] = weight
+    return out
 
 
 class Tally:
@@ -50,23 +68,17 @@ class Tally:
         """flat, counts, starts: a round as follow.Lessons holds it; fight: per decision; logs: the model's log-chances for
         every option of every decision, flat like the options (selfplay.chances)."""
         n, fights = len(counts), info["fightKinds"]
-        if fights != len(FIGHT) or info["kinds"] != fights + len(RUN):
-            raise ValueError("the game has other kinds of options than habits.py knows (Decision.cs, Choices.cs)")
+        kinds = flat["option_kinds"].astype(np.int64)
+        code, per = about(kinds, counts[:, 5], info)  # what most of its options are
         if n == 0 or (counts[:, 5] < 1).any():
             return
-        kinds = flat["option_kinds"].astype(np.int64)
         owner = np.repeat(np.arange(n), counts[:, 5])
         logs = logs.astype(np.float64)
         p = np.exp(logs)
         randomness, top = np.add.reduceat(-p * logs, starts[:, 5]), np.maximum.reduceat(p, starts[:, 5])
-        per = np.zeros((n, fights + len(RUN)), np.int32)
-        np.add.at(per, (owner, kinds), 1)
-        main = per.copy()
-        main[:, [fights + RUN.index(k) for k in SIDE]] = 0
-        about = np.where(main.sum(1) > 0, main.argmax(1), per.argmax(1))  # what most of its options are
         choosing = per[:, FIGHT.index("Pick")] + per[:, FIGHT.index("StopPicking")] > 0
-        for code in np.unique(about[~fight]):
-            self._kind(NAMES.get(RUN[code - fights], RUN[code - fights]), ~fight & (about == code), counts, randomness, top)
+        for c in np.unique(code[~fight]):
+            self._kind(NAMES.get(RUN[c - fights], RUN[c - fights]), ~fight & (code == c), counts, randomness, top)
         self._kind("fight", fight & ~choosing, counts, randomness, top)
         self._kind("fight, choosing cards", fight & choosing, counts, randomness, top)
 

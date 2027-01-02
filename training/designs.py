@@ -26,7 +26,7 @@ import torch.nn.functional as F
 
 from model import RunNet
 from nets import DESIGNS, size
-from habits import card_rewards
+from habits import OPEN, open_weights
 from train import VOCABULARY, Data, best_device, settle, score, show
 from worker import LAB, Workers
 
@@ -222,14 +222,19 @@ def follow(args):
     print(f"saved after {decisions:,} decisions, {spent / 60:.1f} minutes of learning", flush=True)
 
 
+def opened(args):
+    """--open-cards and the like that are switched on, by their names in habits.OPEN."""
+    return {name: w for name in OPEN if (w := getattr(args, f"open_{name}"))}
+
+
 def learn(net, opt, data, guide, guided, args):
     adv = torch.zeros_like(data.flat["advantages"])
     for group in (data.fight, ~data.fight):
         a = data.flat["advantages"][group]
         adv[group] = (a - a.mean()) / (a.std() + 1e-6)
-    spread = None  # --open-cards: at card rewards no offered option's chance may sink to never (as mac/selfplay.py)
-    if args.open_cards:
-        spread = args.open_cards * torch.from_numpy(card_rewards(data.flat["option_kinds"].cpu().numpy(), data.counts[:, 5].cpu().numpy(), data.fight.cpu().numpy(), data.info)).to(adv)
+    spread = None  # --open-cards, --open-shops, --open-events: there no offered option's chance may sink to never (as mac/selfplay.py)
+    if opened(args):
+        spread = torch.from_numpy(open_weights(data.flat["option_kinds"].cpu().numpy(), data.counts[:, 5].cpu().numpy(), data.fight.cpu().numpy(), data.info, opened(args))).to(adv)
     seen, count = {}, 0
     for _ in range(args.epochs):
         for at in shuffled(data.n).split(args.minibatch):
@@ -283,8 +288,8 @@ def train(args):
         print(f"experiment: in practice, healing is not offered at {args.no_heal:.0%} of the rest sites while there is something else to do", flush=True)
     else:
         os.environ.pop("SIM_NO_HEAL", None)
-    if args.open_cards:
-        print(f"at card rewards every offered option is kept from never being chosen (--open-cards {args.open_cards:g})", flush=True)
+    if opened(args):
+        print("every offered option is kept from never being chosen: " + ", ".join(f"--open-{name} {w:g}" for name, w in opened(args).items()), flush=True)
     if saved.exists():  # go on where it stopped
         net.load_state_dict(old["net"]), opt.load_state_dict(old["opt"])
         steady = copy.deepcopy(net)
@@ -366,8 +371,7 @@ def train(args):
         line = dict(step=step, minutes=round(spent / 60, 2), decisions=decisions, play=round(t1 - t0, 2), learn=round(t2 - t1, 2), guided=round(guided, 3), no_heal=args.no_heal, broken=sum(problems.values()),
                     memory_mb=max(q["memoryMb"] for q in notes), batch=round((actor.answered - asked) / max(1, actor.batches), 1), **stats, **(score(runs) if len(runs) else {}))
         actor.batches = 0
-        if args.open_cards:
-            line["open_cards"] = args.open_cards
+        line |= {f"open_{name}": w for name, w in opened(args).items()}
         log.write(json.dumps(line) + "\n")
         log.flush()
         if time.time() - last_save > 600:
@@ -449,6 +453,8 @@ if __name__ == "__main__":
     p.add_argument("--entropy-fight", type=float, default=0.006)
     p.add_argument("--entropy-run", type=float, default=0.03)
     p.add_argument("--open-cards", type=float, default=0, help="at card rewards: this much weight on keeping every offered option's chance away from zero (as mac/selfplay.py); 0: off")
+    p.add_argument("--open-shops", type=float, default=0, help="the same in shops; 0: off")
+    p.add_argument("--open-events", type=float, default=0, help="the same at events and relic choices; 0: off")
     p.add_argument("--average", type=float, default=0.05)
     p.add_argument("--guide", type=float, default=0.5)
     p.add_argument("--guide-minutes", type=float, default=15)
@@ -465,8 +471,8 @@ if __name__ == "__main__":
     a = p.parse_args()
     if not 0 <= a.no_heal <= 1:
         p.error("--no-heal takes a share from 0 to 1")
-    if not 0 <= a.open_cards <= 1:
-        p.error("--open-cards takes a weight from 0 (off) to 1; SpireNet uses 0.003")
+    if not all(0 <= getattr(a, f"open_{name}") <= 1 for name in OPEN):
+        p.error("--open-cards, --open-shops and --open-events take a weight from 0 (off) to 1; SpireNet uses 0.003, 0.003 and 0.001")
     LESSONS, TEACHER = a.lessons, a.teacher or a.lessons / "teacher.pt"
     first = a.what in ("teach", "follow")
     a.epochs, a.minibatch, a.lr = a.epochs or (5 if first else 2), a.minibatch or (4096 if first else 8192), a.lr or (3e-4 if a.what == "follow" else 5e-4 if first else 1e-4)
