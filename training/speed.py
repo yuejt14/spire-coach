@@ -4,9 +4,12 @@ It uses made-up decisions of about the usual size, and does the same work per de
 To tune one design for a computer (the plain call above stays the benchmark that compares computers):
   python speed.py --only cards --budget 12000        smaller pieces (the design's own size: see nets.py)
   python speed.py --only cards --numbers fp16        16-bit numbers of the other kind (speed only: real learning would need more care)
-  python speed.py --only cards --compile             PyTorch's compiler; on Windows it needs Microsoft's C++ compiler"""
+  python speed.py --only cards --compile             PyTorch's compiler; on Windows it needs Microsoft's C++ compiler
+Does it hold that speed once it is hot? The same steps for an hour without a pause, one line a minute:
+  python speed.py --only cards --budget 12000 --minutes 60"""
 import argparse
 import platform
+import subprocess
 import time
 
 import torch
@@ -58,29 +61,68 @@ def wait(device):
         getattr(torch, device).synchronize()
 
 
+def step(net, run, opt, parts, per_step, device, numbers):
+    """One learning step like the real ones: forwards, backwards and an update of the weights. Returns the seconds it took."""
+    t = time.perf_counter()
+    opt.zero_grad(set_to_none=True)
+    for b in parts:
+        with torch.autocast(device, torch.float16 if numbers == "fp16" else torch.bfloat16, enabled=numbers != "32"):
+            scores, value, win = run(b)
+        logs = torch.log_softmax(scores.float(), -1)
+        entropy = -(logs.exp() * logs * b["option_mask"]).sum(-1)
+        judged = net.value_loss(value, b["returns"]) if hasattr(net, "value_loss") else (value.float() - b["returns"]).square()
+        ((-logs[:, 0] + judged + F.binary_cross_entropy_with_logits(win.float(), b["returns"], reduction="none") - 0.01 * entropy).sum() / per_step).backward()
+    torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+    opt.step()
+    wait(device)
+    return time.perf_counter() - t
+
+
 def measure(name, net, parts, per_step, device, seconds, numbers="bf16", run=None):
-    """Learning steps like the real ones: forwards, backwards and an update of the weights. Returns decisions per second of the best third.
+    """Learning steps for some seconds. Prints decisions per second of the best third.
     run: the model to call, when it is a compiled copy of net."""
     opt = torch.optim.Adam(net.parameters(), lr=1e-5)
     run = run or net
     speeds, began = [], time.perf_counter()
     while time.perf_counter() - began < seconds or len(speeds) < 4:
-        t = time.perf_counter()
-        opt.zero_grad(set_to_none=True)
-        for b in parts:
-            with torch.autocast(device, torch.float16 if numbers == "fp16" else torch.bfloat16, enabled=numbers != "32"):
-                scores, value, win = run(b)
-            logs = torch.log_softmax(scores.float(), -1)
-            entropy = -(logs.exp() * logs * b["option_mask"]).sum(-1)
-            judged = net.value_loss(value, b["returns"]) if hasattr(net, "value_loss") else (value.float() - b["returns"]).square()
-            ((-logs[:, 0] + judged + F.binary_cross_entropy_with_logits(win.float(), b["returns"], reduction="none") - 0.01 * entropy).sum() / per_step).backward()
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-        opt.step()
-        wait(device)
-        speeds.append(per_step / (time.perf_counter() - t))
+        speeds.append(per_step / step(net, run, opt, parts, per_step, device, numbers))
     best = sorted(speeds[1:], reverse=True)  # the first step only warms up; other programs can only slow a step down
     best = best[:max(1, len(best) // 3)]
     print(f"{name:<34} {size(net) / 1e6:4.1f} million weights: {sum(best) / len(best):9,.0f} decisions per second ({len(speeds)} steps)", flush=True)
+
+
+def card():
+    """The graphics card's temperature, power, load and memory in use, as nvidia-smi tells them; nothing without it."""
+    try:
+        told = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu,power.draw,utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+                              capture_output=True, text=True, timeout=10).stdout.strip().splitlines()[0].split(",")
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return ""
+    if len(told) != 4:
+        return ""
+    return "; card " + ", ".join(f"{x.strip()} {unit}" for x, unit in zip(told, ("C", "W", "% busy", "MB")))  # a laptop may say [N/A] for one of them
+
+
+def steady(name, net, parts, per_step, device, minutes, numbers="bf16", run=None):
+    """The same learning steps for minutes on end, one line a minute: the speed over all steps of that minute (not the best
+    third as measure takes: here the slow steps are the point), its slowest step, and what the graphics card says.
+    Shows whether a computer holds its speed once it is hot."""
+    opt = torch.optim.Adam(net.parameters(), lr=1e-5)
+    run = run or net
+    step(net, run, opt, parts, per_step, device, numbers)  # the first step only warms up
+    print(f"{name}, {size(net) / 1e6:.1f} million weights, {minutes:g} minutes without a pause", flush=True)
+    began, lines = time.perf_counter(), []  # a line: the steps of one minute (the last may be shorter) and the seconds they took
+    while time.perf_counter() - began < minutes * 60:
+        took, since = [], time.perf_counter()
+        while time.perf_counter() - since < 60 and time.perf_counter() - began < minutes * 60:
+            took.append(step(net, run, opt, parts, per_step, device, numbers))
+        lines.append((len(took), time.perf_counter() - since))
+        print(f"minute {len(lines):3}: {len(took) * per_step / lines[-1][1]:9,.0f} decisions per second (slowest step {per_step / max(took):,.0f}; {len(took)} steps)"
+              f"{card() if device == 'cuda' else ''}", flush=True)
+    speeds, end = [n * per_step / seconds for n, seconds in lines], lines[-10:]
+    late = sum(n for n, _ in end) * per_step / sum(seconds for _, seconds in end)
+    print(f"first minute {speeds[0]:,.0f}, fastest {max(speeds):,.0f}, slowest {min(speeds):,.0f}; the last {len(end)} minutes {late:,.0f} decisions per second: "
+          f"{late / max(speeds):.0%} of the fastest minute", flush=True)
 
 
 def main():
@@ -92,6 +134,7 @@ def main():
     p.add_argument("--budget", type=int, help="places a piece, in place of the design's own")
     p.add_argument("--numbers", choices=["bf16", "fp16", "32"], default="bf16")
     p.add_argument("--compile", action="store_true", help="with torch.compile")
+    p.add_argument("--minutes", type=float, help="run this long without a pause and print the speed of every minute: does the computer hold it once it is hot?")
     a = p.parse_args()
     print(f"{platform.system()} {platform.machine()}, PyTorch {torch.__version__}, on {a.device}", flush=True)
     if a.device == "cuda":
@@ -104,7 +147,11 @@ def main():
         net = make(INFO).to(a.device)
         parts = pieces(batch, INFO, a.device, a.budget or getattr(make, "budget", 1 << 30))
         changed = [f"{len(parts)} pieces of {a.budget} places"] * bool(a.budget) + [f"numbers {a.numbers}"] * (a.numbers != "bf16") + ["compiled"] * a.compile
-        measure(name + (" (" + ", ".join(changed) + ")" if changed else ""), net, parts, batch, a.device, a.seconds, a.numbers, torch.compile(net, dynamic=True) if a.compile else None)
+        name, run = name + (" (" + ", ".join(changed) + ")" if changed else ""), torch.compile(net, dynamic=True) if a.compile else None
+        if a.minutes:
+            steady(name, net, parts, batch, a.device, a.minutes, a.numbers, run)
+        else:
+            measure(name, net, parts, batch, a.device, a.seconds, a.numbers, run)
 
 
 if __name__ == "__main__":
