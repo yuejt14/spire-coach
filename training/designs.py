@@ -246,7 +246,7 @@ def learn(net, opt, data, guide, guided, args):
                 if guided > 0:
                     loss = loss + guided * l["copy"]
                 if spread is not None:
-                    loss = loss - spread[part] * (l["logs"] * b["option_mask"]).sum(-1) / b["option_mask"].sum(-1)
+                    loss = loss - spread[part] * (l["logs"] * b["option_mask"]).sum(-1) / b["option_mask"].sum(-1).clamp(min=1)
                 (loss.sum() / len(at)).backward()
                 kl = (ratio - 1 - moved).detach()
                 for name, x in (("fight_kl", kl[fight]), ("run_kl", kl[~fight]), ("fight_entropy", l["entropy"][fight]), ("run_entropy", l["entropy"][~fight]), ("value_loss", l["value"])):
@@ -283,6 +283,8 @@ def train(args):
         print(f"experiment: in practice, healing is not offered at {args.no_heal:.0%} of the rest sites while there is something else to do", flush=True)
     else:
         os.environ.pop("SIM_NO_HEAL", None)
+    if args.open_cards:
+        print(f"at card rewards every offered option is kept from never being chosen (--open-cards {args.open_cards:g})", flush=True)
     if saved.exists():  # go on where it stopped
         net.load_state_dict(old["net"]), opt.load_state_dict(old["opt"])
         steady = copy.deepcopy(net)
@@ -364,6 +366,8 @@ def train(args):
         line = dict(step=step, minutes=round(spent / 60, 2), decisions=decisions, play=round(t1 - t0, 2), learn=round(t2 - t1, 2), guided=round(guided, 3), no_heal=args.no_heal, broken=sum(problems.values()),
                     memory_mb=max(q["memoryMb"] for q in notes), batch=round((actor.answered - asked) / max(1, actor.batches), 1), **stats, **(score(runs) if len(runs) else {}))
         actor.batches = 0
+        if args.open_cards:
+            line["open_cards"] = args.open_cards
         log.write(json.dumps(line) + "\n")
         log.flush()
         if time.time() - last_save > 600:
@@ -461,6 +465,8 @@ if __name__ == "__main__":
     a = p.parse_args()
     if not 0 <= a.no_heal <= 1:
         p.error("--no-heal takes a share from 0 to 1")
+    if not 0 <= a.open_cards <= 1:
+        p.error("--open-cards takes a weight from 0 (off) to 1; SpireNet uses 0.003")
     LESSONS, TEACHER = a.lessons, a.teacher or a.lessons / "teacher.pt"
     first = a.what in ("teach", "follow")
     a.epochs, a.minibatch, a.lr = a.epochs or (5 if first else 2), a.minibatch or (4096 if first else 8192), a.lr or (3e-4 if a.what == "follow" else 5e-4 if first else 1e-4)

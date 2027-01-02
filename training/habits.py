@@ -30,7 +30,10 @@ OFTEN, HARDLY, FAR, ENOUGH = 200, 0.01, 0.2, 500  # offers for a verdict; "never
 
 def card_rewards(kinds, options, fight, info):
     """Which decisions are card rewards: the choices between fights that offer cards to take (FullRun.cs offers cards of
-    this kind nowhere else). kinds: every option's kind, flat; options: how many options each decision has; fight: per decision."""
+    this kind nowhere else, and beside them only the choices that stand for not taking one). kinds: every option's kind, flat;
+    options: how many options each decision has; fight: per decision."""
+    if info["kinds"] != info["fightKinds"] + len(RUN) or info["fightKinds"] != len(FIGHT):
+        raise ValueError("the game has other kinds of options than habits.py knows (Decision.cs, Choices.cs)")
     owner = np.repeat(np.arange(len(options)), options)
     cards = np.asarray(kinds) == info["fightKinds"] + RUN.index("Card")
     return (np.bincount(owner[cards], minlength=len(options)) > 0) & ~np.asarray(fight, bool)

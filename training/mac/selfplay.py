@@ -11,7 +11,8 @@ designs.py train on a Mac, whose learning in PyTorch manages about 450 decisions
     python training/mac/selfplay.py --teacher FILE --open-cards 0.003
                                                                at card rewards no offered option's chance may sink to never: the
                                                                less likely a card, the harder it is pushed back up (off unless
-                                                               given; log.jsonl then says open_cards in every line)
+                                                               given; log.jsonl then says open_cards in every line. The save
+                                                               does not remember it: give it again at every start)
 
 Runs until a file STOP in lab/runs/selfplay-cards; saves every 10 minutes (as PyTorch, the format of designs.py) and goes on
 from the save; tests at Ascension 10 every hour with the averaged model, on the same 480 runs as train.py, and keeps the
@@ -92,7 +93,7 @@ def losses(model, w, b, slots):
     policy = -mx.minimum(ratio * b["adv"], mx.clip(ratio, 0.8, 1.2) * b["adv"])
     entropy = -(mx.exp(logs) * logs * b["option_mask"]).sum(-1)
     copy_ = (mx.exp(b["wanted"]) * (b["wanted"] - logs) * b["option_mask"]).sum(-1)
-    uneven = -(logs * b["option_mask"]).sum(-1) / b["option_mask"].sum(-1)
+    uneven = -(logs * b["option_mask"]).sum(-1) / mx.maximum(b["option_mask"].sum(-1), 1)
     each = (policy + 0.25 * model.value_loss(value, b["returns"]) + 0.25 * cm.bce_with_logits(win, b["win_returns"]) - b["keep_open"] * entropy + b["guided"] * copy_
             + b["spread"] * uneven)
     kl, fight, run = ratio - 1 - moved, b["fight"] * b["keep"], (1 - b["fight"]) * b["keep"]
@@ -181,7 +182,7 @@ def check(args):
             loss = (-torch.min(ratio * a, ratio.clamp(0.8, 1.2) * a) + 0.25 * net.value_loss(value, b["returns"])
                     + 0.25 * F.binary_cross_entropy_with_logits(win, b["win_returns"].clamp(0, 1), reduction="none")
                     - torch.where(fight, args.entropy_fight, args.entropy_run) * entropy + guided * copied
-                    - spread[rows] * (logs * b["option_mask"]).sum(-1) / b["option_mask"].sum(-1))
+                    - spread[rows] * (logs * b["option_mask"]).sum(-1) / b["option_mask"].sum(-1).clamp(min=1))
             (loss.sum() / len(at)).backward()
             total += loss.sum().item() / len(at)
             kl, f = (ratio - 1 - moved).detach(), fight.float()
@@ -254,6 +255,8 @@ def main():
     p.add_argument("--check", action="store_true", help="compare one learning step with PyTorch's on recorded games, then end")
     p.add_argument("--lessons", type=Path, default=LAB / "runs" / "regent-recorded" / "lessons", help="for --check: a folder with games_*.npz")
     args = p.parse_args()
+    if not 0 <= args.open_cards <= 1:
+        p.error("--open-cards takes a weight from 0 (off) to 1; SpireNet uses 0.003")
     cm.cap_cache(args.cache_gb)
     if args.check:
         return check(args)

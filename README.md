@@ -34,7 +34,7 @@ Needs Windows, an NVIDIA graphics card, the .NET 9 SDK, and Python 3.13 with num
 ## What a training's model tends to choose, hour by hour
 `training/mac/selfplay.py` asks the tested model for its chances on a round of its practice games every ten minutes and writes the sums once an hour into the run's `habits.jsonl`. `lab/venv/bin/python training/habits.py RUN` shows the last six hours next to the run's first six: how random the choices are for every kind of decision, and for cards, shop items, relics, rest sites, paths and events the chance to take each when it is offered. Alarms come first: a kind of decision that became much more or less random, and anything offered often that the model all but never takes.
 
-`--open-cards 0.003` (selfplay.py and `designs.py train`; off unless given) acts on the second kind of alarm at card rewards: the less likely the model finds an offered card, the harder its chance is pushed back up, so no card is given up for good and each is still tried now and then in practice. The strength is SpireNet's for the same step.
+`--open-cards 0.003` (selfplay.py and `designs.py train`; off unless given) acts on the second kind of alarm at card rewards: the less likely the model finds an option it is offered there (a card, or not taking one), the harder its chance is pushed back up, so no card is given up for good and each is still tried now and then in practice. 0.003 is the strength in SpireNet's published Regent settings. The save does not remember the switch: give it again at every start; with it, `log.jsonl` says `open_cards` in every line.
 
 ## Helper PCs
 Download the helper from Releases, unpack it, and double-click `start-helper.cmd`. It asks for the address and key that `show-join-info.cmd` shows on the main PC.
