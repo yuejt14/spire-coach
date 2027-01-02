@@ -68,7 +68,8 @@ class Round(Lessons):
         for group in (fight, ~fight):  # fight moves and choices between fights are judged each on their own scale
             if group.sum() > 1:
                 adv[group] = (raw[group] - raw[group].mean()) / (raw[group].std() + 1e-6)
-        spread = open_weights(self.flat["option_kinds"], self.counts[:, 5], fight, info, opened(args))
+        # Asked only if a switch is on: with all off, a model whose lists habits.py does not know must still train as before.
+        spread = open_weights(self.flat["option_kinds"], self.counts[:, 5], fight, info, opened(args)) if opened(args) else np.zeros(data.n, np.float32)
         self.each |= dict(actions=data.flat["actions"].numpy().astype(np.int32), log_probs=data.flat["log_probs"].numpy(), adv=adv.astype(np.float32), fight=fight.astype(np.float32),
                           keep_open=np.where(fight, args.entropy_fight, args.entropy_run).astype(np.float32), guided=np.full(data.n, guided, np.float32),
                           spread=spread)
