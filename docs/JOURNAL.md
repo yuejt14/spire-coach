@@ -135,6 +135,26 @@ Yardstick: SpireNet Regent                     93.4% (1,000 runs)     goal: 99%,
   been ahead in 10 of 11 tests, by ~3 points (about 68.4% against 65.2% over the last six). Same seeds every test, so
   not yet confirmed on new seeds.
 
+### 2027-01-02 03:35: ppo3 restarted with a barrier against "never"
+- **What:** on the owner's word, ppo3 was stopped cleanly (saved at 385.0 M decisions, copied to
+  `keep-before-barrier.pt`) and restarted from that save with three new switches (commit 142172a):
+  `--open-cards 0.003`, `--open-shops 0.003`, `--open-events 0.001`. At card rewards, in shops, at events and relic
+  choices, the less likely the model finds an offered option, the harder its chance is pushed back up (SpireNet's
+  uniform_kl term at its published strengths). Rest sites, paths and fights are left alone. Still no pull (`--guide 0`).
+  The save does not remember the switches: they go on every start command from now on.
+- **Why:** the tracker showed options the model had all but given up on (over the 6 hours before the restart: 8 card
+  rewards, 62 shop items and 28 event options under 1%; relics at events such as GLASS_EYE, SEA_GLASS, NEOWS_BONES,
+  PAELS_EYE and FUR_COAT at 0.01-0.05% and falling). Exploring one decision at a time almost never gives them a fair
+  trial, so the model can't find out whether they are good.
+- **Baselines** (before the restart): A10 practice over the last 400 rounds 44.7%; fight randomness 0.764; slower
+  average over the last 16 tests 67.8%.
+- **Tripwires** (set before the change; if one trips the run is not touched, the owner decides): fast: A10 practice over
+  the newest 200 rounds more than 5 points under 44.7%, or fight randomness more than 5% from 0.764. Slow: after 3 ignored
+  tests, the slower average's mean over the next 8 tests more than 1.5 points under 67.8% (checked again over 16).
+  Going back means restoring `keep-before-barrier.pt` and the old command.
+- First checks: the run went on from the save, the switches show in every log line, the laptop delivered from the first
+  rounds, learning time ~30 s a round as before. Result pending.
+
 ## Lessons about method
 - One 480-run test is ±4.3 points. Judge by the mean of several tests, a pooled range, or a paired test on the same runs.
 - The best of many tests on the same seeds reads high (selection): best.pt's 69.2% was really ~66%.
