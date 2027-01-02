@@ -28,6 +28,14 @@ WATCHED = ("Card", "Buy", "Relic", "Rest", "Event")  # where an option the model
 OFTEN, HARDLY, FAR, ENOUGH = 200, 0.01, 0.2, 500  # offers for a verdict; "never taken"; randomness this far from the start; decisions for a verdict
 
 
+def card_rewards(kinds, options, fight, info):
+    """Which decisions are card rewards: the choices between fights that offer cards to take (FullRun.cs offers cards of
+    this kind nowhere else). kinds: every option's kind, flat; options: how many options each decision has; fight: per decision."""
+    owner = np.repeat(np.arange(len(options)), options)
+    cards = np.asarray(kinds) == info["fightKinds"] + RUN.index("Card")
+    return (np.bincount(owner[cards], minlength=len(options)) > 0) & ~np.asarray(fight, bool)
+
+
 class Tally:
     """Sums over the rounds of an hour. kinds: kind of decision -> [decisions, options, randomness, chance of the favourite,
     decisions with a favourite over 99%]; items: table -> item -> [offers, chances, times it was the favourite]."""

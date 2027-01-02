@@ -26,6 +26,7 @@ import torch.nn.functional as F
 
 from model import RunNet
 from nets import DESIGNS, size
+from habits import card_rewards
 from train import VOCABULARY, Data, best_device, settle, score, show
 from worker import LAB, Workers
 
@@ -226,6 +227,9 @@ def learn(net, opt, data, guide, guided, args):
     for group in (data.fight, ~data.fight):
         a = data.flat["advantages"][group]
         adv[group] = (a - a.mean()) / (a.std() + 1e-6)
+    spread = None  # --open-cards: at card rewards no offered option's chance may sink to never (as mac/selfplay.py)
+    if args.open_cards:
+        spread = args.open_cards * torch.from_numpy(card_rewards(data.flat["option_kinds"].cpu().numpy(), data.counts[:, 5].cpu().numpy(), data.fight.cpu().numpy(), data.info)).to(adv)
     seen, count = {}, 0
     for _ in range(args.epochs):
         for at in shuffled(data.n).split(args.minibatch):
@@ -241,6 +245,8 @@ def learn(net, opt, data, guide, guided, args):
                 loss = policy + 0.25 * l["value"] + 0.25 * l["win"] - torch.where(fight, args.entropy_fight, args.entropy_run) * l["entropy"]
                 if guided > 0:
                     loss = loss + guided * l["copy"]
+                if spread is not None:
+                    loss = loss - spread[part] * (l["logs"] * b["option_mask"]).sum(-1) / b["option_mask"].sum(-1)
                 (loss.sum() / len(at)).backward()
                 kl = (ratio - 1 - moved).detach()
                 for name, x in (("fight_kl", kl[fight]), ("run_kl", kl[~fight]), ("fight_entropy", l["entropy"][fight]), ("run_entropy", l["entropy"][~fight]), ("value_loss", l["value"])):
@@ -438,6 +444,7 @@ if __name__ == "__main__":
     p.add_argument("--lam", type=float, default=0.99)
     p.add_argument("--entropy-fight", type=float, default=0.006)
     p.add_argument("--entropy-run", type=float, default=0.03)
+    p.add_argument("--open-cards", type=float, default=0, help="at card rewards: this much weight on keeping every offered option's chance away from zero (as mac/selfplay.py); 0: off")
     p.add_argument("--average", type=float, default=0.05)
     p.add_argument("--guide", type=float, default=0.5)
     p.add_argument("--guide-minutes", type=float, default=15)

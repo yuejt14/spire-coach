@@ -8,6 +8,10 @@ designs.py train on a Mac, whose learning in PyTorch manages about 450 decisions
                                                                come first, this Mac plays only what is missing for a round, and
                                                                so learns for most of its time
     python training/mac/selfplay.py --teacher FILE --check     one learning step compared with PyTorch's, on recorded games
+    python training/mac/selfplay.py --teacher FILE --open-cards 0.003
+                                                               at card rewards no offered option's chance may sink to never: the
+                                                               less likely a card, the harder it is pushed back up (off unless
+                                                               given; log.jsonl then says open_cards in every line)
 
 Runs until a file STOP in lab/runs/selfplay-cards; saves every 10 minutes (as PyTorch, the format of designs.py) and goes on
 from the save; tests at Ascension 10 every hour with the averaged model, on the same 480 runs as train.py, and keeps the
@@ -45,7 +49,7 @@ import cards_mlx as cm  # noqa: E402
 from actor import Actor  # noqa: E402
 from brain_mlx import MlxBrain  # noqa: E402
 from follow import Follower, Lessons, from_save, shell, teacher, to_save  # noqa: E402
-from habits import Tally  # noqa: E402
+from habits import Tally, card_rewards  # noqa: E402
 from hub import Hub, fingerprint  # noqa: E402
 from regroup import COUNT_STEP, LENGTH_STEP, up  # noqa: E402
 from train import COL, VOCABULARY, Data, score, show  # noqa: E402
@@ -62,8 +66,10 @@ class Round(Lessons):
         for group in (fight, ~fight):  # fight moves and choices between fights are judged each on their own scale
             if group.sum() > 1:
                 adv[group] = (raw[group] - raw[group].mean()) / (raw[group].std() + 1e-6)
+        spread = np.where(card_rewards(self.flat["option_kinds"], self.counts[:, 5], fight, info), args.open_cards, 0.0)
         self.each |= dict(actions=data.flat["actions"].numpy().astype(np.int32), log_probs=data.flat["log_probs"].numpy(), adv=adv.astype(np.float32), fight=fight.astype(np.float32),
-                          keep_open=np.where(fight, args.entropy_fight, args.entropy_run).astype(np.float32), guided=np.full(data.n, guided, np.float32))
+                          keep_open=np.where(fight, args.entropy_fight, args.entropy_run).astype(np.float32), guided=np.full(data.n, guided, np.float32),
+                          spread=spread.astype(np.float32))
 
 
 NOTES = ("fight_kl", "run_kl", "fight_entropy", "run_entropy")  # as designs.learn reports them; each averaged over its decisions.
@@ -73,7 +79,9 @@ NOTES = ("fight_kl", "run_kl", "fight_entropy", "run_entropy")  # as designs.lea
 
 def losses(model, w, b, slots):
     """designs.py learn for one piece, summed: the clipped policy step, value and win, open choices, and while guided the teacher
-    (or, with --guide-with start, the model the training started from: b["wanted"] holds whichever it is).
+    (or, with --guide-with start, the model the training started from: b["wanted"] holds whichever it is). With --open-cards,
+    at card rewards also how far the chances are from even ones (the mean of -log chance over the options): it grows without
+    bound as any option's chance goes to zero, so no offered card is ever given up for good.
     With it, for NOTES: how far the choices moved from those the games were played with, and how open they are, summed for
     fights and for the choices between them, and how many decisions each sum covers."""
     scores, value, win = model(w, b, slots)
@@ -84,7 +92,9 @@ def losses(model, w, b, slots):
     policy = -mx.minimum(ratio * b["adv"], mx.clip(ratio, 0.8, 1.2) * b["adv"])
     entropy = -(mx.exp(logs) * logs * b["option_mask"]).sum(-1)
     copy_ = (mx.exp(b["wanted"]) * (b["wanted"] - logs) * b["option_mask"]).sum(-1)
-    each = policy + 0.25 * model.value_loss(value, b["returns"]) + 0.25 * cm.bce_with_logits(win, b["win_returns"]) - b["keep_open"] * entropy + b["guided"] * copy_
+    uneven = -(logs * b["option_mask"]).sum(-1) / b["option_mask"].sum(-1)
+    each = (policy + 0.25 * model.value_loss(value, b["returns"]) + 0.25 * cm.bce_with_logits(win, b["win_returns"]) - b["keep_open"] * entropy + b["guided"] * copy_
+            + b["spread"] * uneven)
     kl, fight, run = ratio - 1 - moved, b["fight"] * b["keep"], (1 - b["fight"]) * b["keep"]
     notes = mx.stack([(kl * fight).sum(), (kl * run).sum(), (entropy * fight).sum(), (entropy * run).sum(), fight.sum(), run.sum()])
     return (each * b["keep"]).sum(), mx.stop_gradient(notes)
@@ -135,7 +145,8 @@ def check(args):
         part = {k: f[k].astype(np.float32) if f[k].dtype == np.float16 else f[k].astype(np.int32) if f[k].dtype == np.int16 else f[k] for k in f.files}
     data = Data([part], info, "cpu")
     at = np.random.default_rng(1).permutation(data.n)[:512]
-    print(f"one step on {len(at)} decisions of {path.name}, model {args.start}, lr {args.lr:g}")
+    print(f"one step on {len(at)} decisions of {path.name}, model {args.start}, lr {args.lr:g}"
+          + (f", --open-cards {args.open_cards:g} at {int(card_rewards(data.flat['option_kinds'].numpy(), data.counts[:, 5].numpy(), data.fight.numpy(), info)[at].sum())} card rewards" if args.open_cards else ""))
     worst = 0.0
 
     def start():
@@ -155,6 +166,7 @@ def check(args):
         net, opt = start()
         before = {k: v.detach().clone() for k, v in net.state_dict().items()}
         total, adv, wanted, sums = 0.0, torch.from_numpy(r.each["adv"]), torch.from_numpy(r.flat["wanted"]), np.zeros(6)
+        spread = torch.from_numpy(r.each["spread"])
         for rows in torch.from_numpy(at[np.argsort(-r.length[at], kind="stable")]).split(64):
             b, fight = data.take(rows), data.fight[rows]
             scores, value, win = net(b)
@@ -168,7 +180,8 @@ def check(args):
             copied = (aim.exp() * (aim - logs) * b["option_mask"]).sum(-1)
             loss = (-torch.min(ratio * a, ratio.clamp(0.8, 1.2) * a) + 0.25 * net.value_loss(value, b["returns"])
                     + 0.25 * F.binary_cross_entropy_with_logits(win, b["win_returns"].clamp(0, 1), reduction="none")
-                    - torch.where(fight, args.entropy_fight, args.entropy_run) * entropy + guided * copied)
+                    - torch.where(fight, args.entropy_fight, args.entropy_run) * entropy + guided * copied
+                    - spread[rows] * (logs * b["option_mask"]).sum(-1) / b["option_mask"].sum(-1))
             (loss.sum() / len(at)).backward()
             total += loss.sum().item() / len(at)
             kl, f = (ratio - 1 - moved).detach(), fight.float()
@@ -221,6 +234,8 @@ def main():
     p.add_argument("--lam", type=float, default=0.99)
     p.add_argument("--entropy-fight", type=float, default=0.006)
     p.add_argument("--entropy-run", type=float, default=0.03)
+    p.add_argument("--open-cards", type=float, default=0, help="at card rewards: this much weight on keeping every offered option's chance away from zero (the mean of "
+                   "-log chance over the options, SpireNet's uniform_kl; it uses 0.003), so a card the model gave up on is still tried now and then; 0: off")
     p.add_argument("--average", type=float, default=0.05)
     p.add_argument("--average-slow", type=float, default=0.005, help="a second, slower average of the model, tested beside the first to see which plays better; 0: none")
     p.add_argument("--guide", type=float, default=0.5)
@@ -278,6 +293,8 @@ def main():
         steady = {k: mx.array(v.float().numpy()) for k, v in old["steady"].items()}
     slow = {k: mx.array(v.float().numpy()) for k, v in old["slow"].items()} if saved.exists() and "slow" in old else dict(steady)
     print(f"self-play in MLX: {decisions:,} decisions so far; started from {saved if saved.exists() else args.start}", flush=True)
+    if args.open_cards:
+        print(f"at card rewards every offered option is kept from never being chosen (--open-cards {args.open_cards:g})", flush=True)
 
     actor = Actor(args.workers, info)
     brain = MlxBrain(None, info, weights=learner.w)
@@ -405,6 +422,8 @@ def main():
                         loss=round(float(loss), 4), batch=round((actor.answered - asked) / max(1, actor.batches - batches), 1), broken=sum(problems.values()),
                         memory_gb=round((mx.get_active_memory() + mx.get_cache_memory()) / 2 ** 30, 1), **noted, **fit(data), **(score(runs) if len(runs) else {}),
                         **({f"a10_{k}": v for k, v in score(top).items() if k in ("runs", "win", "act1", "act2", "floor")} if len(top) else {}))
+            if args.open_cards:
+                line["open_cards"] = args.open_cards
             if hub:
                 line |= dict(helped=had, helpers=hub.status())
             log.write(json.dumps(line) + "\n")
