@@ -91,12 +91,24 @@ def measure(name, net, parts, per_step, device, seconds, numbers="bf16", run=Non
     print(f"{name:<34} {size(net) / 1e6:4.1f} million weights: {sum(best) / len(best):9,.0f} decisions per second ({len(speeds)} steps)", flush=True)
 
 
-def card():
-    """The graphics card's temperature, power, load and memory in use, as nvidia-smi tells them; nothing without it."""
+def ask_card():
+    """Starts asking the graphics card for its temperature, power, load and memory (nvidia-smi), without waiting for the
+    answer: it is asked while the steps still run, since a card that has just stopped working reports little load and power."""
     try:
-        told = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu,power.draw,utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
-                              capture_output=True, text=True, timeout=10).stdout.strip().splitlines()[0].split(",")
+        return subprocess.Popen(["nvidia-smi", "--query-gpu=temperature.gpu,power.draw,utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return None  # no such program: not an NVIDIA card
+
+
+def card(asked):
+    """What ask_card's question brought, as the end of a line; nothing if there was no answer."""
+    if asked is None:
+        return ""
+    try:
+        told = asked.communicate(timeout=10)[0].strip().splitlines()[0].split(",")
     except (OSError, subprocess.SubprocessError, IndexError):
+        asked.kill()
         return ""
     if len(told) != 4:
         return ""
@@ -111,18 +123,23 @@ def steady(name, net, parts, per_step, device, minutes, numbers="bf16", run=None
     run = run or net
     step(net, run, opt, parts, per_step, device, numbers)  # the first step only warms up
     print(f"{name}, {size(net) / 1e6:.1f} million weights, {minutes:g} minutes without a pause", flush=True)
-    began, lines = time.perf_counter(), []  # a line: the steps of one minute (the last may be shorter) and the seconds they took
+    began, lines = time.perf_counter(), []  # a line: the steps of one minute and the seconds they took
     while time.perf_counter() - began < minutes * 60:
-        took, since = [], time.perf_counter()
-        while time.perf_counter() - since < 60 and time.perf_counter() - began < minutes * 60:
+        # Minutes end by the clock (began + 60, + 120, ...), so a step that runs over shortens the next line, not the run's last.
+        took, since, asked = [], time.perf_counter(), None
+        until = min(began + 60 * (len(lines) + 1), began + minutes * 60)
+        while time.perf_counter() < until or not took:
+            if asked is None and device == "cuda" and time.perf_counter() > until - 10:
+                asked = ask_card()
             took.append(step(net, run, opt, parts, per_step, device, numbers))
         lines.append((len(took), time.perf_counter() - since))
-        print(f"minute {len(lines):3}: {len(took) * per_step / lines[-1][1]:9,.0f} decisions per second (slowest step {per_step / max(took):,.0f}; {len(took)} steps)"
-              f"{card() if device == 'cuda' else ''}", flush=True)
-    speeds, end = [n * per_step / seconds for n, seconds in lines], lines[-10:]
+        print(f"minute {len(lines):3}: {len(took) * per_step / lines[-1][1]:9,.0f} decisions per second (slowest step {per_step / max(took):,.0f}; {len(took)} steps"
+              f"{f' in {lines[-1][1]:.0f} seconds' if lines[-1][1] < 50 else ''}){card(asked)}", flush=True)
+    whole = [n * per_step / seconds for n, seconds in lines if seconds >= 30] or [n * per_step / seconds for n, seconds in lines]  # a short last line is no minute
+    end = lines[-10:]
     late = sum(n for n, _ in end) * per_step / sum(seconds for _, seconds in end)
-    print(f"first minute {speeds[0]:,.0f}, fastest {max(speeds):,.0f}, slowest {min(speeds):,.0f}; the last {len(end)} minutes {late:,.0f} decisions per second: "
-          f"{late / max(speeds):.0%} of the fastest minute", flush=True)
+    print(f"first minute {whole[0]:,.0f}, fastest {max(whole):,.0f}, slowest {min(whole):,.0f}; the last {len(end)} minutes {late:,.0f} decisions per second: "
+          f"{late / max(whole):.0%} of the fastest minute", flush=True)
 
 
 def main():
@@ -134,8 +151,10 @@ def main():
     p.add_argument("--budget", type=int, help="places a piece, in place of the design's own")
     p.add_argument("--numbers", choices=["bf16", "fp16", "32"], default="bf16")
     p.add_argument("--compile", action="store_true", help="with torch.compile")
-    p.add_argument("--minutes", type=float, help="run this long without a pause and print the speed of every minute: does the computer hold it once it is hot?")
+    p.add_argument("--minutes", type=float, help="with --only: run this long without a pause and print the speed of every minute (does the computer hold it once it is hot?); --seconds then counts for nothing")
     a = p.parse_args()
+    if a.minutes is not None and (a.minutes <= 0 or not a.only):
+        p.error("--minutes takes a time above 0 and needs --only: one design, run for that long")
     print(f"{platform.system()} {platform.machine()}, PyTorch {torch.__version__}, on {a.device}", flush=True)
     if a.device == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
