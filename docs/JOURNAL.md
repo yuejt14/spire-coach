@@ -116,6 +116,15 @@ Yardstick: SpireNet Regent                     93.4% (1,000 runs)     goal: 99%,
   and `design-cards-rest50` (healing withheld at half the rest sites in practice). Opening tests (480 runs) 63.7% and 66.0%:
   chance, not an effect. The graphics card serves rest50 about twice as fast (54 s of play a round against 119 s), so
   compare them at equal decisions, not equal hours. Result pending.
+- **Interim, 20:04 (both still running, no decision):** control 65.7% over 7 tests (3,360 runs, ±1.6): flat. rest50
+  64.0% over 7 tests: fell from 67.9% to about 62% after 27 M decisions, a possible decline, not proven. At equal
+  decisions (3 pairs, to 21 M) control 64.3%, rest50 66.3%, no clear winner; control's tests at ~28 M and ~35 M will be
+  the first matches for rest50's weaker stretch. A lead, picked after looking: rest50 gets past act 2 more often (89.9%
+  against 87.6%) but wins less often from there (71.2% against 75.0%). Desktop's suggestion: let both run until control
+  reaches ~34 M.
+- ppo3 on the Mac at 19:31 (286 M, 22 tests): usual average 64.8%, slower average 66.3%. Since 09:00 the slower one has
+  been ahead in 10 of 11 tests, by ~3 points (about 68.4% against 65.2% over the last six). Same seeds every test, so
+  not yet confirmed on new seeds.
 
 ## Lessons about method
 - One 480-run test is ±4.3 points. Judge by the mean of several tests, a pooled range, or a paired test on the same runs.
